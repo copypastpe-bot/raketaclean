@@ -1,8 +1,8 @@
 # AGENT_STATE
 
 project: raketaclean
-last_updated: 2026-10-30
-updated_by: claude
+last_updated: 2026-11-03
+updated_by: codex (gpt-6-luna)
 status: active
 confidence: high
 
@@ -50,3 +50,4 @@ confidence: high
 - **Деплой:** рабочий бот — пуш → `git pull --ff-only` в `/opt/telegram-bot` → миграции → перезапуск; админ-бот — `rsync` (с согласия владельца) → `sudo raketa-admin-bot-update`.
 - **WAHelp:** рабочий бот входит по логину один раз и на 401 заново не входит — скриптами под его учёткой не ходить. **АТС:** клиент робота при протухшем ключе сам получает новый; ключ — `/home/admin/.pbx.env` (не печатать).
 - Папка `robot_amo` — боевой вход ковров. Прокси вне РФ — общая точка отказа трёх ботов.
+- **Codex setup (03.11):** `~/.codex/AGENTS.md` points to global `~/.claude/CLAUDE.md`; user config has the `CLAUDE.md` fallback and role/skill mappings. Root `AGENTS.md` was removed so project `CLAUDE.md` can load. New session still needs startup verification; other projects were not audited.

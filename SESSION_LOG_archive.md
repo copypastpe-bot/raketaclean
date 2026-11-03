@@ -2244,3 +2244,20 @@ scope: `main` `30e62eb..19b19e2` запушен; ТЗ `docs/plans/2026-10-05-oly
   `session-report` не запускался.
 
 deploy SHA: рабочий бот `19b19e2`. Не запушено: коммит контекста.
+
+---
+
+### 2026-10-08 — внешняя копия базы рабочего бота: снова уходит на contabo
+
+status: выкачено (рабочий бот: 049c8d4 — 08.10, без перезапуска); проверено 09.10: копия за 09.10 пришла на contabo
+actor: claude (Opus, главная сессия проекта monitoring, ТЗ `~/Projects/monitoring/docs/plans/2026-10-08-порядок.md`, задача 1)
+scope: `main` `c71f357..049c8d4` запушен; `scripts/backup_telegram_bot.sh`
+
+- Находка разведки monitoring: на contabo `backups/telegram-bot/` последняя копия — 21.09.
+- Причина: 21.09 в 18:16 выключатели (`OFFSITE_*`, `RETENTION_DAYS` и др.) переехали из `.env`
+  в `switches.env` (`/home/admin/cleanup_env.sh`); скрипт бэкапа читал только `.env`,
+  `OFFSITE_ENABLED` оставался `false` — локальная копия делалась, внешняя молча не уходила.
+- Правка: скрипт после `.env` читает и `switches.env`. Выкачено `git pull --ff-only` в `/opt/telegram-bot`;
+  бот не перезапускался (cron зовёт скрипт напрямую). Канал `crm-offsite-backup` проверен: каталог есть, запись есть.
+- Другие жертвы переезда не найдены: рабочий бот и `raketa-notify` читают `switches.env` через systemd;
+  из cron переехавшие ключи читал только бэкап.
