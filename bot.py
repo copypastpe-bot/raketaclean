@@ -186,6 +186,7 @@ from notifications.amocrm_api import (
     normalize_lead,
 )
 from notifications.amocrm_unsorted import (
+    KIND_MESSAGE as UNSORTED_KIND_MESSAGE,
     OPEN_LEAD_BUTTON_TEXT,
     UnsortedCard,
     build_unsorted_card,
@@ -348,6 +349,10 @@ ORDER_CALENDAR_PICK = _env_int("ORDER_CALENDAR_PICK", 0) == 1
 # карточку обоим админам и напоминает раз в час, пока кто-то не нажмёт кнопку.
 # По умолчанию выключено: записи только отмечаются пропущенными, дел и рассылки нет.
 AMOCRM_UNSORTED_CARDS = _env_int("AMOCRM_UNSORTED_CARDS", 0) == 1
+# Карточки на сообщения (звонки — только под AMOCRM_UNSORTED_CARDS). Решение владельца
+# 2026-11-30: не нужны, переписку ведёт другая служба. Выключено: сообщение отмечается
+# пропущенным, открытые дела по сообщениям рассылка закрывает видом «✅ Ответил».
+AMOCRM_UNSORTED_MESSAGES = _env_int("AMOCRM_UNSORTED_MESSAGES", 0) == 1
 UNSORTED_CARDS_DISPATCH_INTERVAL_SEC = 60
 UNSORTED_DONE_CB_PREFIX = "unsorted_done:"
 # Сторож проведения заказов (ТЗ docs/plans/2026-10-13-order-close-reminder.md):
@@ -2725,10 +2730,15 @@ async def _amocrm_poll_unsorted_once(client: AmoCRMAPIClient) -> None:
                 async with pool.acquire() as conn:
                     await _amocrm_mark_unsorted_action(conn, uid, "ignored", "выключено")
                 continue
-            if unsorted_kind(item) is None:
+            kind = unsorted_kind(item)
+            if kind is None:
                 category = str(item.get("category") or "").strip() or "нет"
                 async with pool.acquire() as conn:
                     await _amocrm_mark_unsorted_action(conn, uid, "ignored", f"категория {category}")
+                continue
+            if kind == UNSORTED_KIND_MESSAGE and not AMOCRM_UNSORTED_MESSAGES:
+                async with pool.acquire() as conn:
+                    await _amocrm_mark_unsorted_action(conn, uid, "ignored", "сообщения выключены")
                 continue
             embedded = item.get("_embedded") if isinstance(item.get("_embedded"), Mapping) else {}
             contacts = embedded.get("contacts") if isinstance(embedded.get("contacts"), list) else []
@@ -2913,6 +2923,38 @@ async def _unsorted_card_send_due(card_id: int, moment: datetime) -> None:
             )
 
 
+async def _unsorted_close_message_cards() -> None:
+    """Сообщения выключены (`AMOCRM_UNSORTED_MESSAGES`): закрыть открытые дела по сообщениям.
+
+    Решение владельца 2026-11-30. Закрываются все открытые дела вида «сообщение»,
+    наступившие и нет; `done_by` пустой — закрыл бот, не админ. У админов карточка
+    переходит в закрытый вид («✅ Ответил», без кнопок) — тем же путём, что после
+    нажатия. Строку, которую держит рассылка, обновление ждёт и получает свежие
+    номера сообщений.
+    """
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            UPDATE amocrm_unsorted_cards
+            SET status='done', done_at=NOW()
+            WHERE status='open' AND kind=$1
+            RETURNING *
+            """,
+            UNSORTED_KIND_MESSAGE,
+        )
+    for row in rows:
+        logger.info(
+            "Неразобранное: дело %s (сообщение, сделка %s) закрыто ботом — сообщения выключены",
+            row["id"], row["lead_id"],
+        )
+        await _unsorted_card_deliver(
+            _unsorted_card_from_row(row),
+            row["id"],
+            previous=_unsorted_card_messages(row["messages"]),
+            closed=True,
+        )
+
+
 async def run_unsorted_cards_dispatch(now: datetime | None = None) -> None:
     """Один проход рассылки карточек «Неразобранного» (фоновая задача, раз в минуту).
 
@@ -2920,9 +2962,17 @@ async def run_unsorted_cards_dispatch(now: datetime | None = None) -> None:
     удаляет прежнюю карточку, присылает её заново и ставит время следующего
     напоминания (+1 час в окне 9–20 МСК). Независима от цикла опроса amoCRM:
     тот выходит навсегда при сбое авторизации, напоминания от этого не встают.
+    Сообщения выключены (`AMOCRM_UNSORTED_MESSAGES`) — сначала закрывает открытые
+    дела по сообщениям (`_unsorted_close_message_cards`).
     """
     if pool is None or not ADMIN_TG_IDS:
         return
+    if not AMOCRM_UNSORTED_MESSAGES:
+        try:
+            await _unsorted_close_message_cards()
+        except Exception as exc:  # noqa: BLE001
+            # Сбой закрытия не должен останавливать карточки звонков ниже.
+            logger.exception("Неразобранное: не удалось закрыть дела по сообщениям: %s", exc)
     moment = now or datetime.now(timezone.utc)
     async with pool.acquire() as conn:
         due = await conn.fetch(

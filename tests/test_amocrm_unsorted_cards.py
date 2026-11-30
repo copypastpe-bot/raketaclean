@@ -95,6 +95,8 @@ class _RealDbCase(unittest.IsolatedAsyncioTestCase):
             ("AMOCRM_API_BASE", API_BASE),
             ("AMOCRM_PIPELINE_ID", PIPELINE),
             ("AMOCRM_UNSORTED_CARDS", True),
+            # Как на проде с 2026-11-30: сообщения выключены, звонки работают.
+            ("AMOCRM_UNSORTED_MESSAGES", False),
         ):
             patcher = mock.patch.object(bot, target, value)
             patcher.start()
@@ -187,6 +189,28 @@ class PollUnsortedTests(_RealDbCase):
         self.assertEqual(client.contact_calls, 0)
         self.send_message.assert_not_awaited()
 
+    async def test_message_skipped_without_card_when_messages_off(self):
+        # Решение владельца 2026-11-30: напоминания о сообщениях не нужны —
+        # переписку ведёт другая служба. Звонки — как прежде.
+        item = _call_item(category="chats")
+        client = FakeAmoClient([item])
+        await bot._amocrm_poll_unsorted_once(client)
+
+        self.assertEqual(await self._cards(), [])
+        seen = await self._seen(item["uid"])
+        self.assertEqual((seen["action"], seen["error"]), ("ignored", "сообщения выключены"))
+        self.assertEqual(client.contact_calls, 0)
+        self.send_message.assert_not_awaited()
+
+    async def test_call_still_gets_card_when_messages_off(self):
+        await bot._amocrm_poll_unsorted_once(FakeAmoClient([_call_item()]))
+        self.assertEqual([card["kind"] for card in await self._cards()], ["call"])
+
+    async def test_message_gets_card_when_messages_on(self):
+        with mock.patch.object(bot, "AMOCRM_UNSORTED_MESSAGES", True):
+            await bot._amocrm_poll_unsorted_once(FakeAmoClient([_call_item(category="chats")]))
+        self.assertEqual([card["kind"] for card in await self._cards()], ["message"])
+
     async def test_unknown_category_ignored_with_category_name(self):
         item = _call_item(category="forms")
         await bot._amocrm_poll_unsorted_once(FakeAmoClient([item]))
@@ -236,14 +260,16 @@ class _CardsCase(_RealDbCase):
         self._next_message_id += 1
         return mock.Mock(message_id=self._next_message_id)
 
-    async def _insert_card(self, *, uid="u1", lead_id=123, status="open", next_send_at=None, messages=None):
+    async def _insert_card(
+        self, *, uid="u1", kind="call", lead_id=123, status="open", next_send_at=None, messages=None
+    ):
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
                 """
                 INSERT INTO amocrm_unsorted_cards (
                     uid, kind, lead_id, contact_name, phone, event_at, status, next_send_at, messages
                 )
-                VALUES ($1, 'call', $2, 'Иван <Петров> & Ко', '+79991234567', $3, $4, $5, $6::jsonb)
+                VALUES ($1, $7, $2, 'Иван <Петров> & Ко', '+79991234567', $3, $4, $5, $6::jsonb)
                 RETURNING id
                 """,
                 uid,
@@ -252,6 +278,7 @@ class _CardsCase(_RealDbCase):
                 status,
                 next_send_at or NOW - timedelta(minutes=1),
                 json.dumps(messages or {}),
+                kind,
             )
 
     async def _card(self, card_id):
@@ -299,6 +326,45 @@ class DispatchTests(_CardsCase):
         self.assertEqual(self.send_message.await_count, 2)
         row = await self._card(card_id)
         self.assertEqual(json.loads(row["messages"]), {str(ADMIN_A): 501, str(ADMIN_B): 502})
+
+    async def test_messages_off_closes_open_message_cards_as_answered(self):
+        # Ещё не наступившее дело тоже закрывается: сообщения выключены целиком.
+        message_id = await self._insert_card(
+            uid="m1",
+            kind="message",
+            next_send_at=NOW + timedelta(minutes=30),
+            messages={str(ADMIN_A): 11, str(ADMIN_B): 22},
+        )
+        call_id = await self._insert_card(uid="c1")
+
+        await bot.run_unsorted_cards_dispatch(NOW)
+
+        row = await self._card(message_id)
+        self.assertEqual(row["status"], "done")
+        self.assertIsNone(row["done_by"])  # закрыл бот, а не админ
+        self.assertIsNotNone(row["done_at"])
+        edits = self.edit_message_text.await_args_list
+        self.assertEqual(
+            sorted((c.kwargs["chat_id"], c.kwargs["message_id"]) for c in edits),
+            [(ADMIN_A, 11), (ADMIN_B, 22)],
+        )
+        for call in edits:
+            self.assertTrue(call.kwargs["text"].endswith("\n✅ Ответил"))
+            self.assertEqual(call.kwargs["reply_markup"].inline_keyboard, [])
+        # Звонок рассылается как прежде, сообщение заново не шлётся.
+        self.assertEqual(self.send_message.await_count, 2)
+        self.delete_message.assert_not_awaited()
+        self.assertEqual((await self._card(call_id))["status"], "open")
+
+    async def test_messages_on_sends_message_card_as_before(self):
+        card_id = await self._insert_card(kind="message")
+
+        with mock.patch.object(bot, "AMOCRM_UNSORTED_MESSAGES", True):
+            await bot.run_unsorted_cards_dispatch(NOW)
+
+        self.assertEqual(self.send_message.await_count, 2)
+        self.edit_message_text.assert_not_awaited()
+        self.assertEqual((await self._card(card_id))["status"], "open")
 
     async def test_evening_reminder_moves_to_next_morning(self):
         card_id = await self._insert_card(next_send_at=_msk(2026, 9, 23, 19, 30))
