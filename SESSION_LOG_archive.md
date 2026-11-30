@@ -2324,3 +2324,24 @@ scope: `main` `2c6418a..b63368c` запушен
 - **Запуск бота** 14.10 — 7 с (13.10 было 46 с — разово, не наш код).
 
 deploy SHA: рабочий бот `b63368c`. Не запушено: коммит контекста.
+
+---
+
+### 2026-10-19 — мониторинг: агент по кнопке владельца перезапускает службы raketaclean; права sudoers raketa-notify
+
+status: сделано (правило sudo на timeweb установлено владельцем)
+actor: claude (Opus, главная сессия проекта monitoring); root-шаги — владелец
+scope: код raketaclean не менялся; timeweb — `/etc/sudoers.d/monitoring-agent-restart` (новый), права `/etc/sudoers.d/raketa-notify`
+
+- **Решение владельца 38** (ТЗ monitoring `docs/plans/2026-10-19-агент-журнал-и-перезапуск.md`): агент-администратор
+  мониторинга может перезапускать `telegram-bot`, `raketa-admin-bot`, `telegram-bot-v2`, `raketa-notify`,
+  `telegram-analytics` — только `systemctl restart` и только после кнопки «Allow» владельца в Telegram. Выключать,
+  останавливать, править код и настройки raketaclean — нельзя. Видит состояние этих служб (`unit-status`) без их журналов.
+- **Правило sudo:** `/etc/sudoers.d/monitoring-agent-restart` — `admin` без пароля только `/usr/bin/systemctl restart
+  <служба>` для пяти служб (ставит `fixes/run-root.sh timeweb fixes/root-agent-restart.sh` проекта monitoring).
+- **`/etc/sudoers.d/raketa-notify`:** права были не 0440 — `visudo -c` отвергал всю настройку; владелец поставил 0440,
+  содержимое не менялось. Если выкладка raketa-notify кладёт этот файл — класть с правами 0440.
+- **Замечено:** `telegram-bot.service` — автозапуск `disabled` (работает с 14.10 13:35, запущен вручную); после
+  перезагрузки timeweb сам не поднимется. Решает владелец.
+
+deploy SHA: не применимо (код raketaclean не менялся). Не запушено: эта запись.
