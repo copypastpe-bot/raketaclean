@@ -1,5 +1,12 @@
 # AGENT_STATE
 
+> Состояние проекта на сегодня. Формат: свод правил agent1, 2.18 (шаблон `templates/AGENT_STATE.template.md`).
+> При закрытии сессии перепроверить каждый факт и исправить устаревшие: «переписать целиком» значит
+> «весь текст верен на сегодня», а не «набрать заново».
+> Разделы: Purpose, Current State, How It Works, Known Limitations. До 100 строк и 12 КБ без этой шапки.
+> Дел здесь нет: дела — `TODO.md`, решения владельца — `DECISIONS.md`, история задачи — журнал задачи.
+> Запрещены вывод команд, квитанции деплоя, разделы «проверено» с командами.
+
 project: raketaclean
 last_updated: 2026-12-02
 updated_by: claude (Opus 5.5)
@@ -57,5 +64,3 @@ confidence: high
 - **WAHelp:** рабочий бот входит по логину один раз и на 401 заново не входит — скриптами под его учёткой не ходить. **АТС:** клиент робота при протухшем ключе сам получает новый; ключ — `/home/admin/.pbx.env` (не печатать).
 - **Сторож проведения** видит только записи за 14 дней. Папка `robot_amo` — боевой вход ковров. Прокси вне РФ — общая точка отказа трёх ботов.
 - **Codex (03.11):** правила — глобальный `CLAUDE.md` через ярлык `~/.codex/AGENTS.md` и `CLAUDE.md` проекта (корневого `AGENTS.md` нет); проверка первого запуска — в `~/Projects/agent1/TODO.md`.
-
-Contract (rules 2.18): rewritten fully at each session close; at most 100 lines and 12 KB. No task list here: tasks live in `TODO.md`, owner decisions in `DECISIONS.md`. Forbidden: command output, deploy receipts, verified-sections with commands.
