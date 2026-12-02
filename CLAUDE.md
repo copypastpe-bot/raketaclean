@@ -29,24 +29,30 @@ Infra map (canonical, token-light): /Users/evgenijpastusenko/Projects/agent1/doc
 Always, whichever bot you touch:
 
 1. `./AGENT_STATE.md`
-2. recent entries in `./SESSION_LOG.md`
+2. `./TODO.md`: sections «Ждёт решения владельца» and «Сейчас»
+3. top 5 entries in `./SESSION_LOG.md`
+4. decision headings: `grep '^## Р-' DECISIONS.md`
+
+Journal files, reports and archives — only by link.
+
+Context lives in this repository: `./AGENT_STATE.md`, `./TODO.md`, `./DECISIONS.md`, `./SESSION_LOG.md`, archives `./TODO_archive.md` and `./SESSION_LOG_archive.md`, task journal `docs/journal/`, subagent reports `docs/reports/`. No copies in agent1.
 
 Worker bot (repository root):
 
-3. `project.md`
-4. `technical_task_google_calendar_integration.md`
-5. `README.md`
-6. `bot.py`
-7. `docs/notification_rules.json`
-8. `notifications/`
-9. `crm/wahelp_service.py`
+5. `project.md`
+6. `technical_task_google_calendar_integration.md`
+7. `README.md`
+8. `bot.py`
+9. `docs/notification_rules.json`
+10. `notifications/`
+11. `crm/wahelp_service.py`
 
 Admin bot (`raketa-admin-bot/`):
 
-3. `raketa-admin-bot/CLAUDE.md`
-4. `raketa-admin-bot/docs/plans/2026-08-24-amo-sync-design.md` (approved design)
-5. current implementation plan in `raketa-admin-bot/docs/plans/`
-6. recon facts: `docs/recon/` (00-summary, 06-matching-metrics)
+5. `raketa-admin-bot/CLAUDE.md`
+6. `raketa-admin-bot/docs/plans/2026-08-24-amo-sync-design.md` (approved design)
+7. current implementation plan in `raketa-admin-bot/docs/plans/`
+8. recon facts: `docs/recon/` (00-summary, 06-matching-metrics)
 
 ## Related Projects
 
