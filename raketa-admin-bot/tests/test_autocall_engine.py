@@ -631,6 +631,32 @@ async def test_calling_without_outcome_waits_then_times_out_to_unknown():
     assert outcome_action["payload"] == {"outcome": "unknown"}
 
 
+async def test_long_conversation_is_not_cut_off_as_unknown():
+    """Р-10 (2026-12-02): АТС пишет звонок в историю только после его конца, а
+    разговор менеджера с клиентом бывает и 10 минут. Пока он идёт, истории нет —
+    это не неудача менеджера; итог, появившийся после конца разговора, — как есть."""
+    store = MemoryAutocallStore()
+    pbx = MemoryPbx()
+    amo = FakeAmo()
+    engine = make_engine(store=store, pbx=pbx, amo=amo)
+    lead_id = 310
+    await store.create(lead_id, phone10=PHONE)
+    now = msk(2026, 8, 31, 14, 0)
+
+    await engine.process_due(await store.get(lead_id), now)
+    calling = await store.get(lead_id)
+
+    await engine.process_due(await store.get(lead_id), now + timedelta(minutes=10))
+    assert await store.get(lead_id) == calling
+    assert all(row["action"] != "outcome" for row in await store.actions_for(lead_id))
+
+    pbx.set_outcome(calling.call_id, Outcome.CONNECTED)
+    await engine.process_due(await store.get(lead_id), now + timedelta(minutes=10, seconds=30))
+    done = await store.get(lead_id)
+    assert done.status == "done"
+    assert done.manager_failures == 0
+
+
 # --- 10. Финальный статус на входе — тихий выход ---
 
 async def test_final_status_input_is_a_silent_noop():

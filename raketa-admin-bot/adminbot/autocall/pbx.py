@@ -319,9 +319,10 @@ class OnlinePbx:
     async def call_outcome(self, call_id: str, *, called_at: datetime) -> Optional[Outcome]:
         """Чем закончился звонок — разбор истории АТС (`mongo_history/search.json`).
 
-        Окно поиска — [called_at−60с; called_at+900с]: запас на задержку
-        записи в истории АТС и на срабатывание таймаута движка (см.
-        engine.CALL_OUTCOME_TIMEOUT_SEC = 300 с). call_id вида "search:…"
+        Окно поиска — [called_at−60с; called_at+900с] по времени НАЧАЛА звонка
+        (`start_stamp`): запас на задержку старта. Длина разговора на окно не
+        влияет — запись появляется после конца звонка, а начало у неё прежнее;
+        ждёт её движок до engine.CALL_OUTCOME_TIMEOUT_SEC. call_id вида "search:…"
         (см. call_now) — ищем по телефону, разобранному из id; иначе — по
         боевому uuid, который вернула АТС. Сам разбор списка записей — в
         чистой `outcome_from_history` (тестируется без сети, см.
