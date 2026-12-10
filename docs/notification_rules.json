@@ -166,6 +166,20 @@
       ]
     },
     {
+      "key": "bonus_correction",
+      "name": "Корректировка бонусов (исправление прошлого, 10 писем в день)",
+      "recipient": "client",
+      "timing": {
+        "delay_minutes": 0
+      },
+      "template": "Корректировка бонусов\n+{{bonus}}\nНа счёте: {{total_bonus}}{{burn_line}}",
+      "variables": [
+        "bonus",
+        "total_bonus",
+        "burn_line"
+      ]
+    },
+    {
       "key": "order_changed_notify_master",
       "name": "Изменение заказа (уведомление мастеру)",
       "recipient": "master",

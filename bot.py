@@ -602,6 +602,7 @@ dp.callback_query.middleware(IgnoreNonPrivateMiddleware())
 pool: asyncpg.Pool | None = None
 daily_reports_task: asyncio.Task | None = None
 birthday_task: asyncio.Task | None = None
+bonus_correction_task: asyncio.Task | None = None
 promo_task: asyncio.Task | None = None
 sent_retry_task: asyncio.Task | None = None
 
@@ -7103,6 +7104,106 @@ async def run_birthday_jobs() -> None:
             await bot.send_message(LOGS_CHAT_ID, "\n".join(lines))
         except Exception as exc:  # noqa: BLE001
             logging.exception("Failed to send birthday bonus summary: %s", exc)
+
+
+BONUS_CORRECTION_LETTERS_PER_DAY = 10
+BONUS_CORRECTION_EVENT = "bonus_correction"
+BONUS_CORRECTION_JOB = "bonus_correction_letters"
+
+
+def _bonus_correction_payload(
+    bonus: int, balance: int, burn: tuple[int, datetime] | None
+) -> dict[str, str]:
+    burn_line = ""
+    if burn is not None:
+        # Сгорит не больше, чем лежит на счёте.
+        amount = min(burn[0], balance)
+        burn_line = (
+            f"\nБлижайшее сгорание: {_format_bonus_amount(amount)} — "
+            f"{_format_expire_label(burn[1])}"
+        )
+    return {
+        "bonus": _format_bonus_amount(bonus),
+        "total_bonus": _format_bonus_amount(balance),
+        "burn_line": burn_line,
+    }
+
+
+async def _send_bonus_correction_letters(
+    conn: asyncpg.Connection, now_utc: datetime
+) -> tuple[int, int] | None:
+    """Письма «Корректировка бонусов» тем, кому исправление прошлого вернуло бонусы.
+
+    Строки возврата (`correction`, `meta.kind='return'`) ждут письма с
+    `meta.notify='pending'`. Общий дневной лимит писем клиентам — 70, обычных
+    писем до 56 в день, поэтому возвратов — не больше десяти в день, первыми те,
+    у кого бонусы сгорают раньше (без сгорания — в конце). Остаток и ближайшее
+    сгорание — свежим расчётом по журналу. Остаток 0 — `skipped`, письма нет;
+    иначе письмо в очередь и `sent` одной транзакцией. Раз в день; `None` —
+    сегодня уже отработано или правил писем нет.
+    """
+    if notification_rules is None:
+        logger.warning("%s: правил писем нет, пропускаю", BONUS_CORRECTION_JOB)
+        return None
+    # События нет в правилах — падаем до отметок: иначе `sent` без письма.
+    notification_rules.get_event(BONUS_CORRECTION_EVENT)
+    if not await _should_run_daily_job(conn, BONUS_CORRECTION_JOB, now_utc):
+        return None
+    pending = await conn.fetch(
+        """
+        SELECT id, client_id, delta
+        FROM bonus_transactions
+        WHERE reason = 'correction'
+          AND client_id IS NOT NULL
+          AND meta->>'kind' = 'return'
+          AND meta->>'notify' = 'pending'
+        """
+    )
+    queue = []
+    for row in pending:
+        state = compute_state(await load_ledger(conn, row["client_id"]), now_utc)
+        queue.append((row, state.balance, next_burn(state)))
+    queue.sort(key=lambda item: (
+        item[2] is None,
+        item[2][1] if item[2] is not None else now_utc,
+        item[0]["client_id"],
+    ))
+    sent = skipped = 0
+    for row, balance, burn in queue[:BONUS_CORRECTION_LETTERS_PER_DAY]:
+        async with conn.transaction():
+            if balance > 0:
+                await _try_enqueue_notification(
+                    conn,
+                    event_key=BONUS_CORRECTION_EVENT,
+                    client_id=row["client_id"],
+                    payload=_bonus_correction_payload(row["delta"], balance, burn),
+                )
+                status = "sent"
+            else:
+                status = "skipped"
+            await conn.execute(
+                "UPDATE bonus_transactions "
+                "SET meta = meta || jsonb_build_object('notify', $2::text) WHERE id = $1",
+                row["id"],
+                status,
+            )
+        if status == "sent":
+            sent += 1
+        else:
+            skipped += 1
+    await _mark_daily_job_run(conn, BONUS_CORRECTION_JOB, now_utc)
+    return sent, skipped
+
+
+async def run_bonus_correction_letters() -> None:
+    if pool is None:
+        return
+    async with pool.acquire() as conn:
+        result = await _send_bonus_correction_letters(conn, datetime.now(timezone.utc))
+    if result is None:
+        logger.info("%s already run today, skipping", BONUS_CORRECTION_JOB)
+        return
+    logger.info("%s: писем %s, остаток 0 — без письма %s", BONUS_CORRECTION_JOB, *result)
 
 
 async def run_promo_reminders() -> None:
@@ -14728,7 +14829,7 @@ async def unknown(msg: Message, state: FSMContext):
     await msg.answer("Команда не распознана. Выберите действие на клавиатуре ниже.", reply_markup=kb)
 
 async def main():
-    global pool, daily_reports_task, birthday_task, promo_task, wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task
+    global pool, daily_reports_task, birthday_task, bonus_correction_task, promo_task, wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task
     notification_rules = _load_notification_rules()
     pool = await asyncpg.create_pool(dsn=DB_DSN, min_size=1, max_size=5)
     dp["pool"] = pool
@@ -14761,6 +14862,10 @@ async def main():
     if birthday_task is None:
         birthday_task = asyncio.create_task(
             schedule_daily_job(12, 0, run_birthday_jobs, "birthday_bonuses")
+        )
+    if bonus_correction_task is None:
+        bonus_correction_task = asyncio.create_task(
+            schedule_daily_job(11, 0, run_bonus_correction_letters, "bonus_correction_letters")
         )
     if promo_task is None:
         promo_task = asyncio.create_task(
