@@ -234,6 +234,8 @@ from crm import (
     send_with_rules,
     set_missing_messenger_logger,
 )
+from loyalty.ledger import compute_state, next_burn
+from loyalty.store import load_all_ledgers, load_ledger, settle_client
 
 # Проверка формата телефона: допускаем +7XXXXXXXXXX, 8XXXXXXXXXX или 9XXXXXXXXX
 # Разрешаем пробелы, дефисы и скобки в пользовательском вводе
@@ -645,19 +647,10 @@ def _format_expire_label(value: datetime | date | None) -> str:
 
 
 async def _get_next_bonus_expire_date(conn: asyncpg.Connection, client_id: int) -> datetime | None:
-    return await conn.fetchval(
-        """
-        SELECT expires_at
-        FROM bonus_transactions
-        WHERE client_id = $1
-          AND delta > 0
-          AND expires_at IS NOT NULL
-          AND expires_at >= NOW()
-        ORDER BY expires_at
-        LIMIT 1
-        """,
-        client_id,
-    )
+    # По остаткам журнала: потраченное начисление со сроком датой сгорания не считается.
+    rows = await load_ledger(conn, client_id)
+    upcoming = next_burn(compute_state(rows, datetime.now(timezone.utc)))
+    return upcoming[1] if upcoming else None
 
 
 async def ensure_promo_schema(conn: asyncpg.Connection) -> None:
@@ -6372,60 +6365,7 @@ async def _exchange_apply(conn: asyncpg.Connection, decision: ExchangeDecision,
 async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[str], int]:
     today_local = datetime.now(MOSCOW_TZ).date()
     errors: list[str] = []
-    refresh_expired_total = 0
-
-    async def _consume_expired_portion(client_id: int, amount: Decimal) -> int:
-        remaining = Decimal(amount)
-        expired_rows = 0
-        while remaining > 0:
-            row = await conn.fetchrow(
-                """
-                WITH available AS (
-                    SELECT
-                        t.id,
-                        (t.delta + COALESCE(SUM(e.delta),0)) AS remaining
-                    FROM bonus_transactions t
-                    LEFT JOIN bonus_transactions e
-                        ON e.meta ->> 'expires_source' = t.id::text
-                    WHERE t.client_id = $1
-                      AND t.delta > 0
-                      AND t.expires_at IS NOT NULL
-                    GROUP BY t.id
-                    HAVING (t.delta + COALESCE(SUM(e.delta),0)) > 0
-                    ORDER BY t.expires_at, t.id
-                    LIMIT 1
-                )
-                SELECT id, remaining FROM available;
-                """,
-                client_id,
-            )
-            if not row:
-                break
-            available = Decimal(row["remaining"])
-            chunk = min(remaining, available)
-            chunk_int = int(chunk)
-            await conn.execute(
-                """
-                INSERT INTO bonus_transactions (client_id, delta, reason, created_at, happened_at, meta)
-                VALUES ($1, $2, 'expire', NOW(), NOW(), jsonb_build_object('reason','birthday_refresh','expires_source',$3::text))
-                """,
-                client_id,
-                -chunk_int,
-                str(row["id"]),
-            )
-            await conn.execute(
-                """
-                UPDATE clients
-                SET bonus_balance = GREATEST(COALESCE(bonus_balance,0) - $1, 0),
-                    last_updated = NOW()
-                WHERE id=$2
-                """,
-                chunk_int,
-                client_id,
-            )
-            remaining -= chunk
-            expired_rows += 1
-        return expired_rows
+    lost_old_gift = 0
 
     rows = await conn.fetch(
         """
@@ -6447,7 +6387,6 @@ async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[
     processed = 0
     for row in rows:
         client_id = row["id"]
-        current_balance = Decimal(row["bonus_balance"] or 0)
         existing = await conn.fetchval(
             """
             SELECT 1
@@ -6465,15 +6404,6 @@ async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[
 
         amount = BONUS_BIRTHDAY_VALUE.quantize(Decimal("1"))
         expires_at = (datetime.now(MOSCOW_TZ) + timedelta(days=365)).astimezone(timezone.utc)
-        expire_needed = Decimal("0")
-        if current_balance >= BONUS_BIRTHDAY_VALUE:
-            expire_needed = BONUS_BIRTHDAY_VALUE
-        if expire_needed > 0:
-            refresh_expired_total += await _consume_expired_portion(client_id, expire_needed)
-            current_balance = Decimal(
-                await conn.fetchval("SELECT COALESCE(bonus_balance,0) FROM clients WHERE id=$1", client_id)
-                or 0
-            )
         try:
             await conn.execute(
                 """
@@ -6489,17 +6419,21 @@ async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[
                 int(amount),
                 client_id,
             )
-            await _enqueue_bonus_change(
-                conn,
-                client_id=client_id,
-                delta=int(amount),
-                balance_after=int((current_balance or Decimal(0)) + amount),
-                expires_at=expires_at,
-            )
+            # Новый подарок сжигает остаток прежнего (подарок не копится), даже если
+            # срок старого наступит через доли секунды. Баланс для писем — только после этого.
+            if await settle_client(conn, client_id, datetime.now(timezone.utc)) > 0:
+                lost_old_gift += 1
             new_balance = await conn.fetchval(
                 "SELECT COALESCE(bonus_balance,0) FROM clients WHERE id=$1",
                 client_id,
             ) or 0
+            await _enqueue_bonus_change(
+                conn,
+                client_id=client_id,
+                delta=int(amount),
+                balance_after=int(new_balance),
+                expires_at=expires_at,
+            )
             await _schedule_birthday_congrats(
                 conn,
                 client_id=client_id,
@@ -6510,57 +6444,25 @@ async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[
             logging.exception("Birthday accrual failed for client %s: %s", client_id, exc)
             errors.append(f"client {client_id}: {exc}")
 
-    return processed, errors, refresh_expired_total
+    return processed, errors, lost_old_gift
 
 
 async def _expire_old_bonuses(conn: asyncpg.Connection) -> tuple[int, list[str]]:
+    # Сгорает только несъеденный остаток начислений — расчёт по журналу клиента
+    # (loyalty/). Момент берём до чтения журнала: строка, дописанная позже, уже
+    # не может взять начисление, сгоревшее к этому моменту.
     now_utc = datetime.now(timezone.utc)
-    rows = await conn.fetch(
-        """
-        SELECT t.id, t.client_id, t.delta
-        FROM bonus_transactions t
-        WHERE t.delta > 0
-          AND t.expires_at IS NOT NULL
-          AND t.expires_at <= $1
-          AND NOT EXISTS (
-                SELECT 1 FROM bonus_transactions e
-                WHERE e.meta ->> 'expires_source' = t.id::text
-          )
-        """,
-        now_utc,
-    )
-
-    if not rows:
-        return 0, []
+    ledgers = await load_all_ledgers(conn)
 
     expired = 0
     errors: list[str] = []
-    for row in rows:
-        client_id = row["client_id"]
-        if client_id is None:
-            continue
-        delta = int(row["delta"])
-        if delta <= 0:
-            continue
+    for client_id, ledger in ledgers.items():
         try:
             balance = await conn.fetchval("SELECT COALESCE(bonus_balance,0) FROM clients WHERE id=$1", client_id) or 0
-            expire_amount = min(balance, delta)
-            if expire_amount <= 0:
+            burned = await settle_client(conn, client_id, now_utc, ledger)
+            if burned <= 0:
                 continue
-            await conn.execute(
-                """
-                INSERT INTO bonus_transactions (client_id, delta, reason, created_at, happened_at, meta)
-                VALUES ($1, $2, 'expire', NOW(), NOW(), jsonb_build_object('expires_source', $3::text))
-                """,
-                client_id,
-                -expire_amount,
-                str(row["id"]),
-            )
-            await conn.execute(
-                "UPDATE clients SET bonus_balance = bonus_balance - $1, last_updated = NOW() WHERE id=$2",
-                expire_amount,
-                client_id,
-            )
+            expire_amount = min(balance, burned)
             await _enqueue_bonus_change(
                 conn,
                 client_id=client_id,
