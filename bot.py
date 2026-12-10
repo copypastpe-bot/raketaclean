@@ -235,7 +235,7 @@ from crm import (
     set_missing_messenger_logger,
 )
 from loyalty.ledger import compute_state, next_burn
-from loyalty.store import load_all_ledgers, load_ledger, settle_client
+from loyalty.store import apply_manual_bonus, load_all_ledgers, load_ledger, settle_client
 
 # Проверка формата телефона: допускаем +7XXXXXXXXXX, 8XXXXXXXXXX или 9XXXXXXXXX
 # Разрешаем пробелы, дефисы и скобки в пользовательском вводе
@@ -9058,10 +9058,13 @@ async def client_edit_apply(msg: Message, state: FSMContext):
                 val = int((msg.text or "0").strip())
             except Exception:
                 return await msg.answer("Нужно целое число. Введите ещё раз.")
-            await conn.execute(
-                "UPDATE clients SET bonus_balance=$1, last_updated=NOW() WHERE id=$2",
-                val,
+            await apply_manual_bonus(
+                conn,
                 client_id,
+                new_balance=val,
+                actor_id=msg.from_user.id,
+                source="client_edit_set",
+                now=datetime.now(timezone.utc),
             )
         elif field == "Бонусы добавить/убавить":
             try:
@@ -9073,13 +9076,13 @@ async def client_edit_apply(msg: Message, state: FSMContext):
                 client_id,
             )
             current_bonus = int(bonus_row["bonus_balance"] or 0) if bonus_row else 0
-            new_bonus = current_bonus + delta
-            if new_bonus < 0:
-                new_bonus = 0
-            await conn.execute(
-                "UPDATE clients SET bonus_balance=$1, last_updated=NOW() WHERE id=$2",
-                new_bonus,
+            await apply_manual_bonus(
+                conn,
                 client_id,
+                new_balance=current_bonus + delta,
+                actor_id=msg.from_user.id,
+                source="client_edit_add",
+                now=datetime.now(timezone.utc),
             )
         updated_rec = await conn.fetchrow(
             "SELECT id, full_name, phone, birthday, bonus_balance, status FROM clients WHERE id=$1",
@@ -9281,7 +9284,14 @@ async def client_set_bonus(msg: Message):
         rec = await _find_client_by_phone(conn, phone_q)
         if not rec:
             return await msg.answer("Клиент не найден по этому номеру.")
-        await conn.execute("UPDATE clients SET bonus_balance=$1, last_updated=NOW() WHERE id=$2", amount, rec["id"])
+        await apply_manual_bonus(
+            conn,
+            rec["id"],
+            new_balance=amount,
+            actor_id=msg.from_user.id,
+            source="client_set_bonus",
+            now=datetime.now(timezone.utc),
+        )
         rec2 = await conn.fetchrow("SELECT id, full_name, phone, birthday, bonus_balance, status FROM clients WHERE id=$1", rec["id"])
     return await msg.answer("Бонусы установлены:\n" + _fmt_client_row(rec2))
 
@@ -9301,10 +9311,14 @@ async def client_add_bonus(msg: Message):
         rec = await _find_client_by_phone(conn, phone_q)
         if not rec:
             return await msg.answer("Клиент не найден по этому номеру.")
-        new_bonus = int(rec["bonus_balance"] or 0) + delta
-        if new_bonus < 0:
-            new_bonus = 0
-        await conn.execute("UPDATE clients SET bonus_balance=$1, last_updated=NOW() WHERE id=$2", new_bonus, rec["id"])
+        await apply_manual_bonus(
+            conn,
+            rec["id"],
+            new_balance=int(rec["bonus_balance"] or 0) + delta,
+            actor_id=msg.from_user.id,
+            source="client_add_bonus",
+            now=datetime.now(timezone.utc),
+        )
         rec2 = await conn.fetchrow("SELECT id, full_name, phone, birthday, bonus_balance, status FROM clients WHERE id=$1", rec["id"])
     return await msg.answer("Бонусы обновлены:\n" + _fmt_client_row(rec2))
 
