@@ -7137,8 +7137,9 @@ async def _send_bonus_correction_letters(
     Строки возврата (`correction`, `meta.kind='return'`) ждут письма с
     `meta.notify='pending'`. Общий дневной лимит писем клиентам — 70, обычных
     писем до 56 в день, поэтому возвратов — не больше десяти в день, первыми те,
-    у кого бонусы сгорают раньше (без сгорания — в конце). Остаток и ближайшее
-    сгорание — свежим расчётом по журналу. Остаток 0 — `skipped`, письма нет;
+    у кого бонусы сгорают раньше (без сгорания — в конце). Очередь и ближайшее
+    сгорание — свежим расчётом по журналу; остаток в письме — карточка клиента
+    (не ниже 0): её клиент и видит. Карточка 0 — `skipped`, письма нет;
     иначе письмо в очередь и `sent` одной транзакцией. Раз в день; `None` —
     сегодня уже отработано или правил писем нет.
     """
@@ -7151,25 +7152,28 @@ async def _send_bonus_correction_letters(
         return None
     pending = await conn.fetch(
         """
-        SELECT id, client_id, delta
-        FROM bonus_transactions
-        WHERE reason = 'correction'
-          AND client_id IS NOT NULL
-          AND meta->>'kind' = 'return'
-          AND meta->>'notify' = 'pending'
+        SELECT t.id, t.client_id, t.delta,
+               GREATEST(COALESCE(c.bonus_balance, 0), 0) AS card
+        FROM bonus_transactions t
+        LEFT JOIN clients c ON c.id = t.client_id
+        WHERE t.reason = 'correction'
+          AND t.client_id IS NOT NULL
+          AND t.meta->>'kind' = 'return'
+          AND t.meta->>'notify' = 'pending'
         """
     )
     queue = []
     for row in pending:
         state = compute_state(await load_ledger(conn, row["client_id"]), now_utc)
-        queue.append((row, state.balance, next_burn(state)))
+        queue.append((row, next_burn(state)))
     queue.sort(key=lambda item: (
-        item[2] is None,
-        item[2][1] if item[2] is not None else now_utc,
+        item[1] is None,
+        item[1][1] if item[1] is not None else now_utc,
         item[0]["client_id"],
     ))
     sent = skipped = 0
-    for row, balance, burn in queue[:BONUS_CORRECTION_LETTERS_PER_DAY]:
+    for row, burn in queue[:BONUS_CORRECTION_LETTERS_PER_DAY]:
+        balance = row["card"]
         async with conn.transaction():
             if balance > 0:
                 await _try_enqueue_notification(

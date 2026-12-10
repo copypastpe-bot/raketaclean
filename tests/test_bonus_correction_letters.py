@@ -159,6 +159,30 @@ class BonusCorrectionLettersTests(unittest.IsolatedAsyncioTestCase):
                          "Ближайшее сгорание: 300 — 01.03.2027")
         self.assertEqual(notify, "sent")
 
+    async def test_balance_in_letter_is_card(self):
+        # Клиент видит карточку. Трата без покрытия: расчёт 1 229, карточка 200 —
+        # «На счёте» 200 и сгорит не больше 200. Карточка 0 при расчёте 500 — без письма.
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO clients (id, bonus_balance) VALUES (1, 200), (2, 0)")
+            await self._tx(conn, 1, 300, "accrual", at("01.03.2026"), at("01.03.2027"))
+            await self._tx(conn, 1, 929, "accrual", at("01.06.2026"), at("01.06.2027"))
+            await self._tx(conn, 1, -900, "expire", at("01.09.2026"))
+            first = await self._correction(conn, 1, 900)
+            await self._tx(conn, 2, 500, "accrual", at("01.06.2026"), at("01.06.2027"))
+            await self._tx(conn, 2, -500, "expire", at("01.09.2026"))
+            second = await self._correction(conn, 2, 500)
+
+            result = await bot._send_bonus_correction_letters(conn, NOW)
+            outbox = await self._outbox(conn)
+            notify = [await self._notify(conn, first), await self._notify(conn, second)]
+
+        self.assertEqual(result, (1, 1))
+        self.assertEqual([r["client_id"] for r in outbox], [1])
+        self.assertEqual(await self._text(outbox[0]),
+                         "Корректировка бонусов\n+900\nНа счёте: 200\n"
+                         "Ближайшее сгорание: 200 — 01.03.2027")
+        self.assertEqual(notify, ["sent", "skipped"])
+
     async def test_no_burn_line_when_nothing_expires(self):
         async with self.pool.acquire() as conn:
             await conn.execute("INSERT INTO clients (id, bonus_balance) VALUES (1, 500)")
