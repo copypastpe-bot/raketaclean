@@ -141,6 +141,35 @@ class BonusLedgerTests(unittest.TestCase):
         self.assertEqual(state.lots[0].reason, "promo")
         self.assertEqual(state.lots[0].remaining, 200)
 
+    def test_expiry_exactly_at_moment_burns(self):
+        # Срок ровно в момент следующей строки: пачка уже сгорела.
+        rows = [
+            row(1, 100, "accrual", "01.01.2026", "01.03.2026"),
+            row(2, 50, "accrual", "01.03.2026"),
+        ]
+        state = compute_state(rows, at("02.03.2026"))
+        self.assertEqual(state.burned, [(1, 100)])
+        self.assertEqual(state.balance, 50)
+
+        # Срок ровно в момент as_of: тоже сгорела.
+        at_as_of = compute_state(rows[:1], at("01.03.2026"))
+        self.assertEqual(at_as_of.burned, [(1, 100)])
+        self.assertEqual(at_as_of.balance, 0)
+
+    def test_reversal_shortfall_goes_general_order(self):
+        rows = [
+            row(1, 400, "accrual", "01.09.2026", "01.09.2027"),
+            row(2, 200, "promo", "02.09.2026", "01.11.2026"),
+            row(3, 300, "accrual", "05.09.2026", "05.09.2027", order_id=7),
+            row(4, -500, "reversal", "06.09.2026", order_id=7),
+        ]
+        state = compute_state(rows, at("10.09.2026"))
+        # 300 снято с заказа 7, нехватка 200 — с ближайшего срока (промо), а не в долг.
+        self.assertEqual(state.uncovered, 0)
+        self.assertEqual(state.balance, 400)
+        self.assertEqual([lot.source_id for lot in state.lots], [1])
+        self.assertEqual(state.lots[0].remaining, 400)
+
     def _base_rows(self):
         return [
             row(1, 300, "birthday", "07.08.2025", "07.08.2026"),
