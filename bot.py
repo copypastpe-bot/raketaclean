@@ -9203,27 +9203,19 @@ async def client_edit_apply(msg: Message, state: FSMContext):
                 val = int((msg.text or "0").strip())
             except Exception:
                 return await msg.answer("Нужно целое число. Введите ещё раз.")
-            await apply_manual_bonus(
-                conn,
-                client_id,
-                new_balance=val,
-                actor_id=msg.from_user.id,
-                source="client_edit_set",
-                now=datetime.now(timezone.utc),
-            )
+            if not await _manual_bonus_or_refuse(
+                msg, conn, client_id, new_balance=val, source="client_edit_set"
+            ):
+                return
         elif field == "Бонусы добавить/убавить":
             try:
                 delta = int((msg.text or "0").strip())
             except Exception:
                 return await msg.answer("Нужно целое число (можно со знаком). Введите ещё раз.")
-            await apply_manual_bonus(
-                conn,
-                client_id,
-                add=delta,
-                actor_id=msg.from_user.id,
-                source="client_edit_add",
-                now=datetime.now(timezone.utc),
-            )
+            if not await _manual_bonus_or_refuse(
+                msg, conn, client_id, add=delta, source="client_edit_add"
+            ):
+                return
         updated_rec = await conn.fetchrow(
             "SELECT id, full_name, phone, birthday, bonus_balance, status FROM clients WHERE id=$1",
             client_id,
@@ -9408,6 +9400,28 @@ async def client_set_birthday(msg: Message):
         logging.exception("client_set_birthday failed")
         return await msg.answer(f"Ошибка при обновлении ДР: {e}")
 
+MANUAL_BONUS_REFUSAL = "Журнал бонусов клиента повреждён, правка не сделана — напишите разработчику."
+
+
+async def _manual_bonus_or_refuse(msg: Message, conn, client_id: int, *, source: str, **change) -> bool:
+    """Ручная правка бонусов (`new_balance=` или `add=`). Журнал клиента не читается —
+    понятный отказ админу вместо молчания (Р-13 п. 1); False — правка не сделана."""
+    try:
+        await apply_manual_bonus(
+            conn,
+            client_id,
+            actor_id=msg.from_user.id,
+            source=source,
+            now=datetime.now(timezone.utc),
+            **change,
+        )
+    except LedgerLoadError as exc:
+        logger.warning("Ручная правка бонусов не сделана: %s", exc)
+        await msg.answer(MANUAL_BONUS_REFUSAL)
+        return False
+    return True
+
+
 @dp.message(Command("client_set_bonus"))
 async def client_set_bonus(msg: Message):
     if not await has_permission(msg.from_user.id, "edit_client"):
@@ -9424,14 +9438,10 @@ async def client_set_bonus(msg: Message):
         rec = await _find_client_by_phone(conn, phone_q)
         if not rec:
             return await msg.answer("Клиент не найден по этому номеру.")
-        await apply_manual_bonus(
-            conn,
-            rec["id"],
-            new_balance=amount,
-            actor_id=msg.from_user.id,
-            source="client_set_bonus",
-            now=datetime.now(timezone.utc),
-        )
+        if not await _manual_bonus_or_refuse(
+            msg, conn, rec["id"], new_balance=amount, source="client_set_bonus"
+        ):
+            return
         rec2 = await conn.fetchrow("SELECT id, full_name, phone, birthday, bonus_balance, status FROM clients WHERE id=$1", rec["id"])
     return await msg.answer("Бонусы установлены:\n" + _fmt_client_row(rec2))
 
@@ -9451,14 +9461,10 @@ async def client_add_bonus(msg: Message):
         rec = await _find_client_by_phone(conn, phone_q)
         if not rec:
             return await msg.answer("Клиент не найден по этому номеру.")
-        await apply_manual_bonus(
-            conn,
-            rec["id"],
-            add=delta,
-            actor_id=msg.from_user.id,
-            source="client_add_bonus",
-            now=datetime.now(timezone.utc),
-        )
+        if not await _manual_bonus_or_refuse(
+            msg, conn, rec["id"], add=delta, source="client_add_bonus"
+        ):
+            return
         rec2 = await conn.fetchrow("SELECT id, full_name, phone, birthday, bonus_balance, status FROM clients WHERE id=$1", rec["id"])
     return await msg.answer("Бонусы обновлены:\n" + _fmt_client_row(rec2))
 
