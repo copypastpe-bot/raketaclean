@@ -208,6 +208,62 @@ class BonusCorrectionTests(unittest.IsolatedAsyncioTestCase):
         for secret in ("+7999", "Тест"):
             self.assertNotIn(secret, err)
 
+    async def _apply_one(self, client_id):
+        """`--apply` и итог одного клиента: строки исправления, карточка, сумма журнала."""
+        await self._run(apply=True)
+        async with self.pool.acquire() as conn:
+            fixes = await conn.fetch(
+                "SELECT reason, delta, meta FROM bonus_transactions "
+                "WHERE client_id = $1 AND reason IN ('correction', 'reset')", client_id)
+            card = await conn.fetchval("SELECT bonus_balance FROM clients WHERE id = $1", client_id)
+            journal = await conn.fetchval(
+                "SELECT COALESCE(sum(delta), 0) FROM bonus_transactions WHERE client_id = $1",
+                client_id)
+        return fixes, card, journal
+
+    async def test_card_differs_from_journal_goes_to_reset(self):
+        # Без недостачи, расчёт 700 больше журнала 300 (как у «возврата»),
+        # но карточка 350 не равна журналу: сброс, карточка остаётся своей цифрой.
+        client_id = 705
+        async with self.pool.acquire() as conn:
+            await self._client(conn, client_id, "Тест Разошлось", "+79990000005", 350)
+            await self._tx(conn, client_id, 500, "accrual", at("01.10.2025"), at("01.10.2026"))
+            await self._tx(conn, client_id, -400, "spend", at("01.11.2025"))
+            await self._tx(conn, client_id, 700, "accrual", at("01.06.2026"), at("01.06.2027"))
+            await self._tx(conn, client_id, -500, "expire", at("01.10.2026"))
+
+        fixes, card, journal = await self._apply_one(client_id)
+
+        self.assertEqual([(r["reason"], r["delta"]) for r in fixes], [("reset", 50)])
+        self.assertEqual(json.loads(fixes[0]["meta"])["balance"], 350)
+        self.assertEqual((card, journal), (350, 350))
+
+    async def test_negative_card_becomes_zero(self):
+        # Трата без покрытия увела карточку и журнал в минус: сброс в ноль.
+        client_id = 706
+        async with self.pool.acquire() as conn:
+            await self._client(conn, client_id, "Тест Минус", "+79990000006", -45)
+            await self._tx(conn, client_id, 100, "accrual", at("01.06.2026"), at("01.06.2027"))
+            await self._tx(conn, client_id, -145, "spend", at("01.07.2026"))
+
+        fixes, card, journal = await self._apply_one(client_id)
+
+        self.assertEqual([(r["reason"], r["delta"]) for r in fixes], [("reset", 45)])
+        self.assertEqual(json.loads(fixes[0]["meta"])["balance"], 0)
+        self.assertEqual((card, journal), (0, 0))
+
+    async def test_card_without_journal_goes_to_reset(self):
+        # Ни одной строки журнала, карточка 120: клиент в расчёте и уходит в сброс.
+        client_id = 707
+        async with self.pool.acquire() as conn:
+            await self._client(conn, client_id, "Тест Без журнала", "+79990000007", 120)
+
+        fixes, card, journal = await self._apply_one(client_id)
+
+        self.assertEqual([(r["reason"], r["delta"]) for r in fixes], [("reset", 120)])
+        self.assertEqual(json.loads(fixes[0]["meta"])["balance"], 120)
+        self.assertEqual((card, journal), (120, 120))
+
 
 if __name__ == "__main__":
     unittest.main()
