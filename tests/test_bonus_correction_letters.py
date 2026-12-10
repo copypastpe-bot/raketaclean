@@ -288,6 +288,26 @@ class BonusCorrectionLettersTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tomorrow_outbox, [2, 1])
         self.assertEqual(tomorrow_notify, "sent")
 
+    async def test_unreadable_row_keeps_letter_pending(self):
+        # Строка журнала клиента 1 не читается (пометка — не объект): ему письма
+        # нет, строка остаётся `pending`, в журнал работы — номер клиента и строки.
+        async with self.pool.acquire() as conn:
+            first = await self._returned_client(conn, 1, 100, NOW + timedelta(days=30))
+            bad_row = await self._tx(conn, 1, 50, "accrual", at("02.12.2026"),
+                                     NOW + timedelta(days=300), meta=[1])
+            second = await self._returned_client(conn, 2, 100, NOW + timedelta(days=40))
+
+            with self.assertLogs(bot.logger, level="WARNING") as logs:
+                result = await bot._send_bonus_correction_letters(conn, NOW)
+            outbox = [r["client_id"] for r in await self._outbox(conn)]
+            notify = [await self._notify(conn, first), await self._notify(conn, second)]
+
+        self.assertEqual(result, (1, 0))
+        self.assertEqual(outbox, [2])
+        self.assertEqual(notify, ["pending", "sent"])
+        self.assertTrue(any("клиент 1" in line and f"строка журнала бонусов {bad_row}" in line
+                            for line in logs.output), logs.output)
+
     async def test_second_run_same_day_sends_nothing(self):
         async with self.pool.acquire() as conn:
             await self._twelve_clients(conn)

@@ -31,11 +31,26 @@ _SELECT = """
     FROM bonus_transactions
 """
 
+class LedgerLoadError(ValueError):
+    """Строку журнала нельзя разобрать. В тексте — номер строки и клиента, без телефона.
+
+    Ежедневные задачи пропускают такого клиента и пишут о нём в журнал работы
+    (Р-12 п. 6); разовый `scripts/bonus_correction.py` на ней падает.
+    """
+
+    def __init__(self, row_id: int, client_id: int | None, reason: str):
+        super().__init__(f"строка журнала бонусов {row_id} (клиент {client_id}) не читается: {reason}")
+        self.row_id = row_id
+        self.client_id = client_id
+
+
 def _meta(value) -> dict:
     if value is None:
         return {}
     if isinstance(value, str):
-        return json.loads(value)
+        value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError("пометка не объект")
     return dict(value)
 
 def _order_id(record, meta: dict) -> int | None:
@@ -46,14 +61,21 @@ def _order_id(record, meta: dict) -> int | None:
     return None
 
 def _row(record) -> LedgerRow:
-    meta = _meta(record["meta"])
+    try:
+        meta = _meta(record["meta"])
+    except ValueError as exc:
+        raise LedgerLoadError(record["id"], record["client_id"], "пометка не объект") from exc
+    try:
+        order_id = _order_id(record, meta)
+    except (TypeError, ValueError) as exc:
+        raise LedgerLoadError(record["id"], record["client_id"], "номер уборки не число") from exc
     return LedgerRow(
         id=record["id"],
         delta=record["delta"],
         reason=record["reason"],
         happened_at=record["happened_at"],
         expires_at=record["expires_at"],
-        order_id=_order_id(record, meta),
+        order_id=order_id,
         meta=meta,
     )
 

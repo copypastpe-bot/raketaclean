@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import asyncpg
 
 import bot
+from loyalty import store
 from loyalty.ledger import compute_state
 from loyalty.store import load_all_ledgers, load_ledger, settle_client
 
@@ -319,6 +320,108 @@ class BonusSettleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expires[0]["delta"], -300)
         self.assertEqual(json.loads(expires[0]["meta"]),
                          {"rule": "ledger", "sources": [old_gift]})
+
+    # --- Нечитаемая строка журнала (Р-12 п. 6) ---
+
+    PHONE = "+70000000001"
+
+    async def _broken_client(self, conn, now, *, client_id=CLIENT, birthday=None) -> int:
+        """Карточка 600: 500 истекли вчера, 100 с битой пометкой. Возвращает номер битой строки."""
+        await self._client(conn, 600, client_id=client_id, birthday=birthday)
+        await conn.execute("UPDATE clients SET phone=$1 WHERE id=$2", self.PHONE, client_id)
+        await self._tx(conn, 500, "accrual", now - timedelta(days=400), now - timedelta(days=1),
+                       client_id=client_id)
+        return await self._tx(conn, 100, "accrual", now - timedelta(days=10),
+                              now + timedelta(days=300), client_id=client_id, meta=[1])
+
+    async def test_unreadable_row_load_error_names_row(self):
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            not_object = await self._tx(conn, 100, "accrual", now, meta=[1])
+            not_number = await self._tx(conn, -100, "reversal", now, client_id=CLIENT + 1,
+                                        meta={"source": "cleaning_cancel", "order_id": "семь"})
+            errors = []
+            for client_id in (CLIENT, CLIENT + 1):
+                with self.assertRaises(store.LedgerLoadError) as ctx:
+                    await load_ledger(conn, client_id)
+                errors.append(ctx.exception)
+
+        self.assertEqual([e.row_id for e in errors], [not_object, not_number])
+        self.assertIn(f"строка журнала бонусов {not_object}", str(errors[0]))
+        self.assertIn("пометка не объект", str(errors[0]))
+        self.assertIn(f"строка журнала бонусов {not_number}", str(errors[1]))
+        self.assertIn("номер уборки не число", str(errors[1]))
+
+    async def test_expire_skips_client_with_unreadable_row(self):
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            bad_row = await self._broken_client(conn, now)
+            await self._client(conn, 400, client_id=CLIENT + 1)
+            await self._tx(conn, 400, "accrual", now - timedelta(days=400),
+                           now - timedelta(days=1), client_id=CLIENT + 1)
+
+            with patch.object(bot, "_enqueue_bonus_change", new=AsyncMock()), \
+                 self.assertLogs(level="WARNING") as logs:
+                expired, errors = await bot._expire_old_bonuses(conn)
+            card = await self._card(conn)
+            other_card = await self._card(conn, CLIENT + 1)
+            bad_expires = await self._expire_rows(conn)
+
+        self.assertEqual(expired, 1)
+        self.assertEqual(other_card, 0)
+        self.assertEqual(card, 600)
+        self.assertEqual(bad_expires, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f"строка журнала бонусов {bad_row} (клиент {CLIENT})", errors[0])
+        log = "\n".join(logs.output)
+        self.assertIn(f"строка журнала бонусов {bad_row} (клиент {CLIENT})", log)
+        self.assertNotIn(self.PHONE, log)
+
+    async def test_birthday_skips_client_with_unreadable_row(self):
+        now = datetime.now(timezone.utc)
+        today = datetime.now(MSK).date()
+        birthday = date(1990, today.month, today.day)
+        async with self.pool.acquire() as conn:
+            bad_row = await self._broken_client(conn, now, birthday=birthday)
+            await self._client(conn, 0, client_id=CLIENT + 1, birthday=birthday)
+
+            with patch.object(bot, "_enqueue_bonus_change", new=AsyncMock()), \
+                 patch.object(bot, "_schedule_birthday_congrats", new=AsyncMock()) as congrats, \
+                 self.assertLogs(level="WARNING") as logs:
+                processed, errors, _ = await bot._accrue_birthday_bonuses(conn)
+            gifts = await conn.fetch(
+                "SELECT client_id FROM bonus_transactions WHERE reason='birthday' ORDER BY client_id")
+            card = await self._card(conn)
+            other_card = await self._card(conn, CLIENT + 1)
+
+        self.assertEqual(processed, 1)
+        self.assertEqual([row["client_id"] for row in gifts], [CLIENT + 1])
+        self.assertEqual((card, other_card), (600, 300))
+        self.assertEqual(congrats.await_args.kwargs["client_id"], CLIENT + 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f"строка журнала бонусов {bad_row} (клиент {CLIENT})", errors[0])
+        log = "\n".join(logs.output)
+        self.assertIn(f"строка журнала бонусов {bad_row} (клиент {CLIENT})", log)
+        self.assertNotIn(self.PHONE, log)
+
+    async def test_next_expire_date_none_for_unreadable_row(self):
+        now = datetime.now(timezone.utc)
+        later = now + timedelta(days=40)
+        async with self.pool.acquire() as conn:
+            bad_row = await self._broken_client(conn, now)
+            await self._client(conn, 300, client_id=CLIENT + 1)
+            await self._tx(conn, 300, "accrual", now - timedelta(days=100), later,
+                           client_id=CLIENT + 1)
+
+            with self.assertLogs(level="WARNING") as logs:
+                bad_date = await bot._get_next_bonus_expire_date(conn, CLIENT)
+            other_date = await bot._get_next_bonus_expire_date(conn, CLIENT + 1)
+
+        self.assertIsNone(bad_date)
+        self.assertEqual(other_date, later)
+        log = "\n".join(logs.output)
+        self.assertIn(f"строка журнала бонусов {bad_row} (клиент {CLIENT})", log)
+        self.assertNotIn(self.PHONE, log)
 
 if __name__ == "__main__":
     unittest.main()

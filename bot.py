@@ -235,7 +235,7 @@ from crm import (
     set_missing_messenger_logger,
 )
 from loyalty.ledger import compute_state, next_burn
-from loyalty.store import apply_manual_bonus, load_ledger, settle_client
+from loyalty.store import LedgerLoadError, apply_manual_bonus, load_ledger, settle_client
 
 # Проверка формата телефона: допускаем +7XXXXXXXXXX, 8XXXXXXXXXX или 9XXXXXXXXX
 # Разрешаем пробелы, дефисы и скобки в пользовательском вводе
@@ -649,7 +649,12 @@ def _format_expire_label(value: datetime | date | None) -> str:
 
 async def _get_next_bonus_expire_date(conn: asyncpg.Connection, client_id: int) -> datetime | None:
     # По остаткам журнала: потраченное начисление со сроком датой сгорания не считается.
-    rows = await load_ledger(conn, client_id)
+    try:
+        rows = await load_ledger(conn, client_id)
+    except LedgerLoadError as exc:
+        # Р-12 п. 6: битая строка не роняет письмо — даты просто нет.
+        logger.warning("Дата сгорания бонусов не посчитана: %s", exc)
+        return None
     upcoming = next_burn(compute_state(rows, datetime.now(timezone.utc)))
     return upcoming[1] if upcoming else None
 
@@ -6406,6 +6411,9 @@ async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[
         amount = BONUS_BIRTHDAY_VALUE.quantize(Decimal("1"))
         expires_at = (datetime.now(MOSCOW_TZ) + timedelta(days=365)).astimezone(timezone.utc)
         try:
+            # Р-12 п. 6: журнал клиента не читается — подарок не пишем, клиент
+            # пропущен (ошибка с номером строки — в журнал работы ниже).
+            await load_ledger(conn, client_id)
             await conn.execute(
                 """
                 INSERT INTO bonus_transactions (client_id, delta, reason, created_at, happened_at, expires_at, meta)
@@ -7169,8 +7177,19 @@ async def _send_bonus_correction_letters(
     )
     queue = []
     for row in pending:
-        state = compute_state(await load_ledger(conn, row["client_id"]), now_utc)
-        queue.append((row, next_burn(state)))
+        try:
+            rows = await load_ledger(conn, row["client_id"])
+        except LedgerLoadError as exc:
+            # Р-12 п. 6: клиента пропускаем, строка остаётся `pending`.
+            logger.warning(
+                "%s: клиент %s пропущен, строка %s осталась pending: %s",
+                BONUS_CORRECTION_JOB,
+                row["client_id"],
+                row["id"],
+                exc,
+            )
+            continue
+        queue.append((row, next_burn(compute_state(rows, now_utc))))
     queue.sort(key=lambda item: (
         item[1] is None,
         item[1][1] if item[1] is not None else now_utc,
