@@ -108,26 +108,33 @@ async def apply_manual_bonus(
     conn,
     client_id: int,
     *,
-    new_balance: int,
+    new_balance: int | None = None,
+    add: int | None = None,
     actor_id: int,
     source: str,
     now: datetime,
 ) -> int:
-    """Ручная правка: карточка становится `new_balance`, разница — строка журнала.
+    """Ручная правка: «поставить» (`new_balance`) или «добавить/убавить» (`add`, со знаком).
 
-    Прибавка живёт год, убавка без срока (для расчёта это трата). Ниже нуля — 0.
-    Строку клиента держим до конца записи: иначе сгорание в ту же секунду
-    пропадёт из карточки. Клиента нет — ничего не пишем, возвращаем 0.
+    Ровно одно из двух. Под блокировкой клиента сначала дожигаем истёкшее на `now`
+    (Р-12 п. 1), потом читаем карточку: поставленная цифра не уплывёт в 12:00,
+    а прибавка ляжет на живой остаток. Разница с карточкой — строка журнала:
+    прибавка живёт год, убавка без срока (для расчёта это трата). Ниже нуля — 0.
+    Клиента нет — ничего не пишем, возвращаем 0.
     """
-    new_balance = max(int(new_balance), 0)
+    if (new_balance is None) == (add is None):
+        raise ValueError("apply_manual_bonus: нужно ровно одно из new_balance и add")
     async with conn.transaction():
+        await settle_client(conn, client_id, now)
         record = await conn.fetchrow(
             "SELECT COALESCE(bonus_balance, 0) AS balance FROM clients WHERE id = $1 FOR UPDATE",
             client_id,
         )
         if record is None:
             return 0
-        delta = new_balance - int(record["balance"])
+        card = int(record["balance"])
+        new_balance = max(int(new_balance if new_balance is not None else card + add), 0)
+        delta = new_balance - card
         if delta == 0:
             return new_balance
         await conn.execute(

@@ -9193,15 +9193,10 @@ async def client_edit_apply(msg: Message, state: FSMContext):
                 delta = int((msg.text or "0").strip())
             except Exception:
                 return await msg.answer("Нужно целое число (можно со знаком). Введите ещё раз.")
-            bonus_row = await conn.fetchrow(
-                "SELECT bonus_balance FROM clients WHERE id=$1",
-                client_id,
-            )
-            current_bonus = int(bonus_row["bonus_balance"] or 0) if bonus_row else 0
             await apply_manual_bonus(
                 conn,
                 client_id,
-                new_balance=current_bonus + delta,
+                add=delta,
                 actor_id=msg.from_user.id,
                 source="client_edit_add",
                 now=datetime.now(timezone.utc),
@@ -9436,7 +9431,7 @@ async def client_add_bonus(msg: Message):
         await apply_manual_bonus(
             conn,
             rec["id"],
-            new_balance=int(rec["bonus_balance"] or 0) + delta,
+            add=delta,
             actor_id=msg.from_user.id,
             source="client_add_bonus",
             now=datetime.now(timezone.utc),

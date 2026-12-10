@@ -14,11 +14,13 @@ import json
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
 
+import bot
 from loyalty.ledger import compute_state
-from loyalty.store import apply_manual_bonus, load_ledger
+from loyalty.store import apply_manual_bonus, load_ledger, settle_client
 
 TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
 SCHEMA = "bonus_manual_test"
@@ -185,7 +187,8 @@ class BonusManualTests(unittest.IsolatedAsyncioTestCase):
         """Сгорание в ту же секунду не пропадает: правка ждёт строку клиента и берёт свежую карточку."""
         async with self.pool.acquire() as conn:
             await self._client(conn, 500)
-            await self._tx(conn, 500, "accrual", days(-400), days(-1))
+            await self._tx(conn, 200, "accrual", days(-400), days(-1))
+            await self._tx(conn, 300, "accrual", days(-100), days(265))
 
         settle = await self.pool.acquire()
         manual_conn = await self.pool.acquire()
@@ -217,6 +220,144 @@ class BonusManualTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card, 400)
         self.assertEqual(journal, card)
         self.assertEqual([row["delta"] for row in manual], [100])
+
+    async def _half_expired(self, conn):
+        """Карточка 800: из них 500 уже истекли, но ещё не сожжены, 300 живые."""
+        await self._client(conn, 800)
+        await self._tx(conn, 500, "accrual", days(-400), days(-1))
+        await self._tx(conn, 300, "accrual", days(-100), days(265))
+
+    async def test_set_burns_expired_first(self):
+        """«Поставить 500» — после правки и после ежедневного сгорания на карточке 500."""
+        async with self.pool.acquire() as conn:
+            await self._half_expired(conn)
+
+            result = await apply_manual_bonus(
+                conn, CLIENT, new_balance=500, actor_id=ADMIN,
+                source="client_set_bonus", now=NOW)
+            card_after_edit = await self._card(conn)
+            daily = await settle_client(conn, CLIENT, days(1))
+            card = await self._card(conn)
+            journal = await self._journal_sum(conn)
+
+        self.assertEqual(result, 500)
+        self.assertEqual(card_after_edit, 500)
+        self.assertEqual(daily, 0)
+        self.assertEqual(card, 500)
+        self.assertEqual(journal, card)
+
+    async def test_add_burns_expired_first(self):
+        """«Добавить 100» — 300 живых + 100, и ежедневное сгорание ничего не меняет."""
+        async with self.pool.acquire() as conn:
+            await self._half_expired(conn)
+
+            result = await apply_manual_bonus(
+                conn, CLIENT, add=100, actor_id=ADMIN,
+                source="client_add_bonus", now=NOW)
+            card_after_edit = await self._card(conn)
+            daily = await settle_client(conn, CLIENT, days(1))
+            card = await self._card(conn)
+            journal = await self._journal_sum(conn)
+            manual = await self._manual_rows(conn)
+
+        self.assertEqual(result, 400)
+        self.assertEqual(card_after_edit, 400)
+        self.assertEqual(daily, 0)
+        self.assertEqual(card, 400)
+        self.assertEqual(journal, card)
+        self.assertEqual([row["delta"] for row in manual], [100])
+
+    async def test_needs_exactly_one_of_set_and_add(self):
+        async with self.pool.acquire() as conn:
+            await self._client(conn, 300)
+            for kwargs in ({}, {"new_balance": 500, "add": 100}):
+                with self.assertRaises(ValueError):
+                    await apply_manual_bonus(
+                        conn, CLIENT, actor_id=ADMIN, source="client_set_bonus", now=NOW,
+                        **kwargs)
+            rows = await conn.fetchval("SELECT count(*) FROM bonus_transactions")
+
+        self.assertEqual(rows, 0)
+
+
+class _Conn:
+    """Без базы: обработчику нужна только запись клиента для ответа админу."""
+
+    def __init__(self):
+        self.queries: list[str] = []
+
+    async def fetchrow(self, query, *args):
+        self.queries.append(query)
+        return {"id": CLIENT, "bonus_balance": 999}
+
+
+class _Acquire:
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def __aenter__(self):
+        return self.conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _Pool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        return _Acquire(self.conn)
+
+
+class ManualBonusHandlersTests(unittest.IsolatedAsyncioTestCase):
+    """«Добавить/убавить» передают прибавку, а не остаток, прочитанный до блокировки."""
+
+    async def asyncSetUp(self):
+        self.conn = _Conn()
+        self.apply = AsyncMock(return_value=0)
+        patches = [
+            patch.object(bot, "pool", _Pool(self.conn)),
+            patch.object(bot, "has_permission", AsyncMock(return_value=True)),
+            patch.object(bot, "apply_manual_bonus", self.apply),
+            patch.object(bot, "_find_client_by_phone",
+                         AsyncMock(return_value={"id": CLIENT, "bonus_balance": 999})),
+            patch.object(bot, "_fmt_client_row", MagicMock(return_value="клиент")),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _msg(self, text):
+        msg = MagicMock()
+        msg.text = text
+        msg.from_user.id = ADMIN
+        msg.answer = AsyncMock()
+        return msg
+
+    async def test_client_add_bonus_passes_add(self):
+        await bot.client_add_bonus(self._msg("/client_add_bonus 0000 -50"))
+
+        self.apply.assert_awaited_once()
+        kwargs = self.apply.await_args.kwargs
+        self.assertEqual(kwargs["add"], -50)
+        self.assertNotIn("new_balance", kwargs)
+
+    async def test_client_edit_add_passes_add(self):
+        state = MagicMock()
+        state.get_data = AsyncMock(
+            return_value={"client_id": CLIENT, "edit_field": "Бонусы добавить/убавить"})
+        state.update_data = AsyncMock()
+        state.set_state = AsyncMock()
+        state.clear = AsyncMock()
+
+        await bot.client_edit_apply(self._msg("100"), state)
+
+        self.apply.assert_awaited_once()
+        kwargs = self.apply.await_args.kwargs
+        self.assertEqual(kwargs["add"], 100)
+        self.assertNotIn("new_balance", kwargs)
+        self.assertFalse(any("SELECT bonus_balance" in q for q in self.conn.queries))
 
 
 if __name__ == "__main__":
