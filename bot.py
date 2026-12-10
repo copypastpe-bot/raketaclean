@@ -7143,10 +7143,11 @@ async def _send_bonus_correction_letters(
     `meta.notify='pending'`. Общий дневной лимит писем клиентам — 70, обычных
     писем до 56 в день, поэтому возвратов — не больше десяти в день, первыми те,
     у кого бонусы сгорают раньше (без сгорания — в конце). Очередь и ближайшее
-    сгорание — свежим расчётом по журналу; остаток в письме — карточка клиента
-    (не ниже 0): её клиент и видит. Карточка 0 — `skipped`, письма нет;
-    иначе письмо в очередь и `sent` одной транзакцией; постановка упала —
-    строка остаётся `pending` до другого дня, остальные клиенты идут дальше.
+    сгорание — свежим расчётом по журналу. В транзакции клиента сначала
+    дожигаем истёкшее (`settle_client`, Р-12 п. 3), потом остаток в письме —
+    карточка клиента (не ниже 0): её клиент и видит. Карточка 0 — `skipped`,
+    письма нет; иначе письмо в очередь и `sent` одной транзакцией; постановка
+    упала — строка остаётся `pending` до другого дня, остальные клиенты идут дальше.
     Раз в день; `None` — сегодня уже отработано или правил писем нет.
     """
     if notification_rules is None:
@@ -7158,10 +7159,8 @@ async def _send_bonus_correction_letters(
         return None
     pending = await conn.fetch(
         """
-        SELECT t.id, t.client_id, t.delta,
-               GREATEST(COALESCE(c.bonus_balance, 0), 0) AS card
+        SELECT t.id, t.client_id, t.delta
         FROM bonus_transactions t
-        LEFT JOIN clients c ON c.id = t.client_id
         WHERE t.reason = 'correction'
           AND t.client_id IS NOT NULL
           AND t.meta->>'kind' = 'return'
@@ -7179,10 +7178,15 @@ async def _send_bonus_correction_letters(
     ))
     sent = skipped = 0
     for row, burn in queue[:BONUS_CORRECTION_LETTERS_PER_DAY]:
-        balance = row["card"]
-        status = "sent" if balance > 0 else "skipped"
         try:
             async with conn.transaction():
+                await settle_client(conn, row["client_id"], now_utc)
+                card = await conn.fetchval(
+                    "SELECT COALESCE(bonus_balance, 0) FROM clients WHERE id = $1",
+                    row["client_id"],
+                )
+                balance = max(int(card or 0), 0)
+                status = "sent" if balance > 0 else "skipped"
                 if status == "sent":
                     # Ошибку не глотаем: упала постановка — откатится и отметка.
                     await enqueue_notification(

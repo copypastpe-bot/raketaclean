@@ -183,6 +183,30 @@ class BonusCorrectionLettersTests(unittest.IsolatedAsyncioTestCase):
                          "Ближайшее сгорание: 200 — 01.03.2027")
         self.assertEqual(notify, ["sent", "skipped"])
 
+    async def test_letter_burns_expired_before_sending(self):
+        # Начисление 300 истекло в 10:00, письмо в 11:00: сначала сгорание —
+        # «На счёте» без этих 300, карточка уменьшена, строка сгорания есть.
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO clients (id, bonus_balance) VALUES (1, 1229)")
+            await self._tx(conn, 1, 300, "accrual", at("01.12.2025"), at("10.12.2026", 10))
+            await self._tx(conn, 1, 929, "accrual", at("01.06.2026"), at("01.06.2027"))
+            await self._tx(conn, 1, -900, "expire", at("01.09.2026"))
+            await self._correction(conn, 1, 900)
+
+            result = await bot._send_bonus_correction_letters(conn, NOW)
+            outbox = await self._outbox(conn)
+            card = await conn.fetchval("SELECT bonus_balance FROM clients WHERE id = 1")
+            burned_now = await conn.fetch(
+                "SELECT delta FROM bonus_transactions WHERE reason = 'expire' AND happened_at = $1",
+                NOW)
+
+        self.assertEqual(result, (1, 0))
+        self.assertEqual(await self._text(outbox[0]),
+                         "Корректировка бонусов\n+900\nНа счёте: 929\n"
+                         "Ближайшее сгорание: 929 — 01.06.2027")
+        self.assertEqual(card, 929)
+        self.assertEqual([row["delta"] for row in burned_now], [-300])
+
     async def test_no_burn_line_when_nothing_expires(self):
         async with self.pool.acquire() as conn:
             await conn.execute("INSERT INTO clients (id, bonus_balance) VALUES (1, 500)")
