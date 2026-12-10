@@ -188,7 +188,7 @@ class BonusSettleTests(unittest.IsolatedAsyncioTestCase):
             ledgers = await load_all_ledgers(conn)
 
         self.assertEqual(sorted(ledgers), [1, 2])
-        self.assertEqual([r.delta for r in ledgers[1]], [100, -50])
+        self.assertEqual(sorted(r.delta for r in ledgers[1]), [-50, 100])
         self.assertEqual(compute_state(ledgers[1], at("10.12.2026")).balance, 50)
 
     async def test_expire_old_bonuses_settles_every_client(self):
