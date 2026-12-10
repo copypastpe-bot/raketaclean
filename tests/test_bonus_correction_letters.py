@@ -230,6 +230,40 @@ class BonusCorrectionLettersTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outbox, [])
         self.assertEqual(notify, "skipped")
 
+    async def test_enqueue_failure_keeps_pending(self):
+        # Постановка письма клиенту 1 падает уже после записи в очередь: и письмо,
+        # и отметка откатываются, строка остаётся `pending` и уходит на следующий день.
+        real_enqueue = bot.enqueue_notification
+
+        async def flaky_enqueue(conn, rules, *, client_id, **kwargs):
+            outbox_id = await real_enqueue(conn, rules, client_id=client_id, **kwargs)
+            if client_id == 1:
+                raise asyncpg.PostgresError("очередь недоступна")
+            return outbox_id
+
+        async with self.pool.acquire() as conn:
+            first = await self._returned_client(conn, 1, 100, NOW + timedelta(days=30))
+            second = await self._returned_client(conn, 2, 100, NOW + timedelta(days=40))
+
+            with patch.object(bot, "enqueue_notification", flaky_enqueue), \
+                    self.assertLogs(bot.logger, level="WARNING") as logs:
+                today = await bot._send_bonus_correction_letters(conn, NOW)
+            today_outbox = [r["client_id"] for r in await self._outbox(conn)]
+            today_notify = [await self._notify(conn, first), await self._notify(conn, second)]
+
+            tomorrow = await bot._send_bonus_correction_letters(conn, NOW + timedelta(days=1))
+            tomorrow_outbox = [r["client_id"] for r in await self._outbox(conn)]
+            tomorrow_notify = await self._notify(conn, first)
+
+        self.assertEqual(today, (1, 0))
+        self.assertEqual(today_outbox, [2])
+        self.assertEqual(today_notify, ["pending", "sent"])
+        self.assertTrue(any("bonus_correction_letters" in line and "очередь недоступна" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(tomorrow, (1, 0))
+        self.assertEqual(tomorrow_outbox, [2, 1])
+        self.assertEqual(tomorrow_notify, "sent")
+
     async def test_second_run_same_day_sends_nothing(self):
         async with self.pool.acquire() as conn:
             await self._twelve_clients(conn)

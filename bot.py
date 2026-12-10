@@ -7140,8 +7140,9 @@ async def _send_bonus_correction_letters(
     у кого бонусы сгорают раньше (без сгорания — в конце). Очередь и ближайшее
     сгорание — свежим расчётом по журналу; остаток в письме — карточка клиента
     (не ниже 0): её клиент и видит. Карточка 0 — `skipped`, письма нет;
-    иначе письмо в очередь и `sent` одной транзакцией. Раз в день; `None` —
-    сегодня уже отработано или правил писем нет.
+    иначе письмо в очередь и `sent` одной транзакцией; постановка упала —
+    строка остаётся `pending` до другого дня, остальные клиенты идут дальше.
+    Раз в день; `None` — сегодня уже отработано или правил писем нет.
     """
     if notification_rules is None:
         logger.warning("%s: правил писем нет, пропускаю", BONUS_CORRECTION_JOB)
@@ -7174,23 +7175,34 @@ async def _send_bonus_correction_letters(
     sent = skipped = 0
     for row, burn in queue[:BONUS_CORRECTION_LETTERS_PER_DAY]:
         balance = row["card"]
-        async with conn.transaction():
-            if balance > 0:
-                await _try_enqueue_notification(
-                    conn,
-                    event_key=BONUS_CORRECTION_EVENT,
-                    client_id=row["client_id"],
-                    payload=_bonus_correction_payload(row["delta"], balance, burn),
+        status = "sent" if balance > 0 else "skipped"
+        try:
+            async with conn.transaction():
+                if status == "sent":
+                    # Ошибку не глотаем: упала постановка — откатится и отметка.
+                    await enqueue_notification(
+                        conn,
+                        notification_rules,
+                        event_key=BONUS_CORRECTION_EVENT,
+                        client_id=row["client_id"],
+                        payload=_bonus_correction_payload(row["delta"], balance, burn),
+                    )
+                await conn.execute(
+                    "UPDATE bonus_transactions "
+                    "SET meta = meta || jsonb_build_object('notify', $2::text) WHERE id = $1",
+                    row["id"],
+                    status,
                 )
-                status = "sent"
-            else:
-                status = "skipped"
-            await conn.execute(
-                "UPDATE bonus_transactions "
-                "SET meta = meta || jsonb_build_object('notify', $2::text) WHERE id = $1",
+        except Exception as exc:  # noqa: BLE001
+            # Строка осталась `pending`: письмо уйдёт в другой день.
+            logger.warning(
+                "%s: клиент %s, строка %s осталась pending, повтор завтра: %s",
+                BONUS_CORRECTION_JOB,
+                row["client_id"],
                 row["id"],
-                status,
+                exc,
             )
+            continue
         if status == "sent":
             sent += 1
         else:
