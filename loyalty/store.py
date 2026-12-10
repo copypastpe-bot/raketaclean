@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from loyalty.ledger import LedgerRow, compute_state
+
+# Добавленные вручную бонусы живут год (бриф `docs/plans/2026-12-10-бонусы-сгорание-brief.md`).
+MANUAL_LOT_TTL = timedelta(days=365)
 
 # Уборки пишут номер заказа не в столбец `order_id`, а в `meta` (cleaning/handlers.py,
 # cleaning/admin_ops.py). Номера уборок и обычных заказов идут из разных таблиц
@@ -101,3 +104,50 @@ async def settle_client(
             client_id,
         )
     return amount
+
+async def apply_manual_bonus(
+    conn,
+    client_id: int,
+    *,
+    new_balance: int,
+    actor_id: int,
+    source: str,
+    now: datetime,
+) -> int:
+    """Ручная правка: карточка становится `new_balance`, разница — строка журнала.
+
+    Прибавка живёт год, убавка без срока (для расчёта это трата). Ниже нуля — 0.
+    Строку клиента держим до конца записи: иначе сгорание в ту же секунду
+    пропадёт из карточки. Клиента нет — ничего не пишем, возвращаем 0.
+    """
+    new_balance = max(int(new_balance), 0)
+    async with conn.transaction():
+        record = await conn.fetchrow(
+            "SELECT COALESCE(bonus_balance, 0) AS balance FROM clients WHERE id = $1 FOR UPDATE",
+            client_id,
+        )
+        if record is None:
+            return 0
+        delta = new_balance - int(record["balance"])
+        if delta == 0:
+            return new_balance
+        await conn.execute(
+            """
+            INSERT INTO bonus_transactions
+                (client_id, delta, reason, created_at, happened_at, expires_at, meta)
+            VALUES ($1, $2, 'manual_adjustment', $3, $3, $4,
+                    jsonb_build_object('source', $5::text, 'by', $6::bigint))
+            """,
+            client_id,
+            delta,
+            now,
+            now + MANUAL_LOT_TTL if delta > 0 else None,
+            source,
+            actor_id,
+        )
+        await conn.execute(
+            "UPDATE clients SET bonus_balance = $1, last_updated = NOW() WHERE id = $2",
+            new_balance,
+            client_id,
+        )
+    return new_balance
