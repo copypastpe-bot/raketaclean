@@ -235,7 +235,7 @@ from crm import (
     set_missing_messenger_logger,
 )
 from loyalty.ledger import compute_state, next_burn
-from loyalty.store import apply_manual_bonus, load_all_ledgers, load_ledger, settle_client
+from loyalty.store import apply_manual_bonus, load_ledger, settle_client
 
 # Проверка формата телефона: допускаем +7XXXXXXXXXX, 8XXXXXXXXXX или 9XXXXXXXXX
 # Разрешаем пробелы, дефисы и скобки в пользовательском вводе
@@ -6450,17 +6450,22 @@ async def _accrue_birthday_bonuses(conn: asyncpg.Connection) -> tuple[int, list[
 
 async def _expire_old_bonuses(conn: asyncpg.Connection) -> tuple[int, list[str]]:
     # Сгорает только несъеденный остаток начислений — расчёт по журналу клиента
-    # (loyalty/). Момент берём до чтения журнала: строка, дописанная позже, уже
-    # не может взять начисление, сгоревшее к этому моменту.
+    # (loyalty/). Момент берём до обхода: строка, дописанная позже, уже не может
+    # взять начисление, сгоревшее к этому моменту. Журнал каждого клиента читает
+    # `settle_client` под блокировкой, а не по утреннему снимку: ручная правка
+    # или письмо могли сжечь его минуту назад.
     now_utc = datetime.now(timezone.utc)
-    ledgers = await load_all_ledgers(conn)
+    client_ids = await conn.fetch(
+        "SELECT DISTINCT client_id FROM bonus_transactions WHERE client_id IS NOT NULL ORDER BY client_id"
+    )
 
     expired = 0
     errors: list[str] = []
-    for client_id, ledger in ledgers.items():
+    for record in client_ids:
+        client_id = record["client_id"]
         try:
             balance = await conn.fetchval("SELECT COALESCE(bonus_balance,0) FROM clients WHERE id=$1", client_id) or 0
-            burned = await settle_client(conn, client_id, now_utc, ledger)
+            burned = await settle_client(conn, client_id, now_utc)
             if burned <= 0:
                 continue
             expire_amount = min(balance, burned)

@@ -68,16 +68,15 @@ async def load_all_ledgers(conn) -> dict[int, list[LedgerRow]]:
         ledgers.setdefault(record["client_id"], []).append(_row(record))
     return ledgers
 
-async def settle_client(
-    conn,
-    client_id: int,
-    now: datetime,
-    rows: list[LedgerRow] | None = None,
-) -> int:
-    """Сжигает то, что по журналу сгорело на `now`, но ещё не списано. Возвращает сожжённое."""
+async def settle_client(conn, client_id: int, now: datetime) -> int:
+    """Сжигает то, что по журналу сгорело на `now`, но ещё не списано. Возвращает сожжённое.
+
+    Сначала берём строку клиента, потом читаем журнал: ежедневный обход, ручная
+    правка и письмо сжигают по очереди, и каждый видит сожжённое предыдущим.
+    """
     async with conn.transaction():
-        if rows is None:
-            rows = await load_ledger(conn, client_id)
+        await conn.execute("SELECT id FROM clients WHERE id = $1 FOR UPDATE", client_id)
+        rows = await load_ledger(conn, client_id)
         state = compute_state(rows, now)
         amount = sum(row.delta for row in rows) - state.balance
         if amount <= 0:

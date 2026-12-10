@@ -10,6 +10,7 @@
 и даты взяты из настоящих историй; номера клиентов не пишутся.
 """
 
+import asyncio
 import json
 import os
 import unittest
@@ -220,6 +221,65 @@ class BonusSettleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notify.await_args.kwargs["client_id"], CLIENT)
         self.assertEqual(notify.await_args.kwargs["delta"], -300)
         self.assertEqual(notify.await_args.kwargs["balance_after"], 300)
+
+    async def test_settle_waits_for_client_and_reads_ledger_after(self):
+        """Два сгорания в одну секунду: второе ждёт строку клиента и читает журнал после первого."""
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await self._client(conn, 500)
+            await self._tx(conn, 500, "accrual", now - timedelta(days=400), now - timedelta(days=1))
+
+        first = await self.pool.acquire()
+        second = await self.pool.acquire()
+        try:
+            tx = first.transaction()
+            await tx.start()
+            burned_first = await settle_client(first, CLIENT, now)
+            task = asyncio.create_task(settle_client(second, CLIENT, now))
+            await asyncio.sleep(0.3)
+            self.assertFalse(task.done())
+            await tx.commit()
+            burned_second = await asyncio.wait_for(task, timeout=5)
+            card = await self._card(second)
+            expires = await self._expire_rows(second)
+        finally:
+            await self.pool.release(first)
+            await self.pool.release(second)
+
+        self.assertEqual((burned_first, burned_second), (500, 0))
+        self.assertEqual(card, 0)
+        self.assertEqual([row["delta"] for row in expires], [-500])
+
+    async def test_expire_old_bonuses_does_not_repeat_burn_from_elsewhere(self):
+        """Ручная правка или письмо сожгли клиента между «снимком» и обходом — обход не сжигает второй раз."""
+        now = datetime.now(timezone.utc)
+        days = lambda n: now + timedelta(days=n)  # noqa: E731
+        async with self.pool.acquire() as conn:
+            await self._client(conn, 600)
+            await self._tx(conn, 500, "accrual", days(-400), days(-35))
+            await self._tx(conn, -200, "spend", days(-300))
+            await self._tx(conn, 300, "accrual", days(-100), days(265))
+
+        other = await self.pool.acquire()
+
+        async def burned_elsewhere_first(conn, client_id, at_moment, *args, **kwargs):
+            await settle_client(other, client_id, at_moment)
+            return await settle_client(conn, client_id, at_moment, *args, **kwargs)
+
+        try:
+            async with self.pool.acquire() as conn:
+                with patch.object(bot, "settle_client", new=burned_elsewhere_first), \
+                     patch.object(bot, "_enqueue_bonus_change", new=AsyncMock()) as notify:
+                    expired, errors = await bot._expire_old_bonuses(conn)
+                card = await self._card(conn)
+                expires = await self._expire_rows(conn)
+        finally:
+            await self.pool.release(other)
+
+        self.assertEqual((expired, errors), (0, []))
+        self.assertEqual(card, 300)
+        self.assertEqual([row["delta"] for row in expires], [-300])
+        notify.assert_not_awaited()
 
     async def test_next_expire_date_skips_spent_lot(self):
         """Ближайшая дата сгорания — по остаткам, а не по первому начислению со сроком."""
