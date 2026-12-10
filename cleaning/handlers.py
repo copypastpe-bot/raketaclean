@@ -982,12 +982,15 @@ async def do_provesti(msg: Message, state: FSMContext, **kw) -> None:
                     order_id,
                     bonus_expires_at,
                 )
-            new_balance = int(client_row["bonus_balance"] or 0) - bonus_spend + bonus_earned
-            await conn.execute(
-                "UPDATE clients SET bonus_balance=$1 WHERE id=$2",
-                new_balance,
+            # Прибавляем и вычитаем, а не ставим прочитанное в начале: сгорание
+            # между чтением клиента и этой записью иначе пропадёт из карточки.
+            new_balance = int(await conn.fetchval(
+                "UPDATE clients SET bonus_balance = COALESCE(bonus_balance, 0) - $1 + $2 "
+                "WHERE id = $3 RETURNING bonus_balance",
+                bonus_spend,
+                bonus_earned,
                 client_id,
-            )
+            ))
             await _enqueue_cleaning_completed_notifications(
                 conn,
                 notification_rules,

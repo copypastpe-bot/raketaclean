@@ -133,6 +133,11 @@ class _ProvestiConn:
             return {"id": self.order_id}
         return None
 
+    async def fetchval(self, query, *args):
+        if "UPDATE clients SET bonus_balance" in query:
+            return 0  # остаток бонусов после уборки (RETURNING)
+        return None
+
     async def execute(self, query, *args):
         self.executed.append((query, args))
         return "INSERT 1"
