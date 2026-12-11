@@ -37,6 +37,11 @@ TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
 MIGRATION_SQL = (
     Path(__file__).resolve().parent.parent / "app" / "migrations" / "0015_promo_callbacks.sql"
 ).read_text(encoding="utf-8")
+# С 2026-12-11 обработчик пишет в `promo_callbacks` вид отклика и смотрит
+# `bonus_burn_warnings` (ТЗ docs/plans/2026-12-11-бонусы-предупреждение.md, задача 3).
+BURN_WARNINGS_MIGRATION_SQL = (
+    Path(__file__).resolve().parent.parent / "app" / "migrations" / "0020_bonus_burn_warnings.sql"
+).read_text(encoding="utf-8")
 SCHEMA = "promo_inbound_test"
 
 # Только то, что читает и пишет обработчик входящих, — не копия прода.
@@ -197,6 +202,7 @@ class PromoInboundRealDbTests(unittest.IsolatedAsyncioTestCase):
             await admin.execute(f"SET search_path TO {SCHEMA}")
             # Ровно та же миграция, что применяет владелец на проде.
             await admin.execute(MIGRATION_SQL)
+            await admin.execute(BURN_WARNINGS_MIGRATION_SQL)
         finally:
             await admin.close()
         self.pool = await asyncpg.create_pool(

@@ -3845,6 +3845,9 @@ async def _record_promo_callback(
     phone: str | None,
     name: str | None,
     response_text: str,
+    kind: str = "promo",
+    burn_amount: int | None = None,
+    burn_date: date | None = None,
 ) -> None:
     """Заявка на звонок по отклику на промо — строка `promo_callbacks`.
 
@@ -3852,12 +3855,17 @@ async def _record_promo_callback(
     заводит сделку в «Новом лиде» с тегом «Отклик на промо», дальше звонит
     автозвонок. Рабочий бот в CRM не пишет. Сбой записи не должен лишить
     человека ответа: исключение уходит в журнал, обработчик идёт дальше.
+
+    `kind='burn_warning'` — «1» на предупреждение о сгорании бонусов (Р-15,
+    миграция 0020): с суммой и датой из письма админ-бот называет сделку
+    «Сгорание бонусов — <имя>» и пишет примечание.
     """
     try:
         await conn.execute(
             """
-            INSERT INTO promo_callbacks (source, client_id, lead_id, phone, name, response_text)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO promo_callbacks
+                (source, client_id, lead_id, phone, name, response_text, kind, burn_amount, burn_date)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """,
             source,
             client_id,
@@ -3865,6 +3873,9 @@ async def _record_promo_callback(
             phone,
             name,
             response_text,
+            kind,
+            burn_amount,
+            burn_date,
         )
     except Exception:  # noqa: BLE001
         logger.exception(
@@ -4849,6 +4860,74 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
         if rating_score is not None and client:
             rating_order = await _select_pending_rating_order(conn, client["id"])
 
+        # «1» и «стоп» на предупреждение о сгорании бонусов (Р-15, ТЗ
+        # docs/plans/2026-12-11-бонусы-предупреждение.md, задача 3): ответ
+        # относится к последнему письму с вопросом — предупреждение забирает его,
+        # только если пришло позже просьбы об оценке и позже промо.
+        if is_interest or is_stop:
+            warning = await _burn_warning_owner(
+                conn,
+                client["id"],
+                rating_asked_at=rating_order["asked_at"] if is_interest and rating_order else None,
+            )
+            if warning is not None:
+                if warning["responded_at"] is not None:
+                    return False
+                response_kind = "stop" if is_stop else "interest"
+                if is_stop:
+                    await conn.execute(
+                        """
+                        UPDATE clients
+                        SET promo_opt_out = TRUE,
+                            promo_opt_out_at = NOW(),
+                            last_updated = NOW()
+                        WHERE id=$1
+                        """,
+                        client["id"],
+                    )
+                await conn.execute(
+                    """
+                    UPDATE bonus_burn_warnings
+                    SET responded_at = NOW(),
+                        response_kind = $2
+                    WHERE client_id = $1
+                      AND responded_at IS NULL
+                    """,
+                    client["id"],
+                    response_kind,
+                )
+                if is_interest:
+                    await _record_promo_callback(
+                        conn,
+                        source="client",
+                        client_id=client["id"],
+                        phone=client["phone"],
+                        name=client["full_name"],
+                        response_text=normalized_text,
+                        kind="burn_warning",
+                        burn_amount=warning["amount"],
+                        burn_date=warning["burn_date"],
+                    )
+                channel_kind = _resolve_channel_kind(channel_alias, "clients_tg", channel_uuid)
+                try:
+                    contact = ClientContact(
+                        client_id=client["id"],
+                        phone=client["phone"],
+                        name=client["full_name"] or "Клиент",
+                        preferred_channel=channel_kind or client.get("wahelp_preferred_channel"),
+                        wa_user_id=client.get("wahelp_user_id_wa"),
+                        tg_user_id=client.get("wahelp_user_id_tg"),
+                        max_user_id=client.get("wahelp_user_id_max"),
+                        requires_connection=bool(client.get("wahelp_requires_connection")),
+                    )
+                    await send_with_rules(
+                        conn, contact, text=STOP_AUTO_REPLY if is_stop else CLIENT_PROMO_INTEREST_REPLY,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to send %s auto-reply to burn warning, client %s: %s",
+                                   response_kind, client["id"], exc)
+                return True
+
         if rating_score is not None and rating_order:
             await _process_rating_response(
                 conn,
@@ -4952,7 +5031,8 @@ _RATING_TABLES = {"order": "orders", "cleaning": "cleaning_orders"}
 
 
 async def _select_pending_rating_order(conn: asyncpg.Connection, client_id: int) -> asyncpg.Record | None:
-    """Работа клиента, к которой отнести ответ-цифру: `kind` ('order'|'cleaning') и `id`.
+    """Работа клиента, к которой отнести ответ-цифру: `kind` ('order'|'cleaning'), `id`
+    и `asked_at` — когда просили оценку.
 
     Кандидаты — работы за 30 дней без оценки. Заказы химчистки — как раньше;
     уборки — только те, по которым оценку просили (у уборок до выката оценку не
@@ -4961,7 +5041,7 @@ async def _select_pending_rating_order(conn: asyncpg.Connection, client_id: int)
     """
     return await conn.fetchrow(
         """
-        SELECT kind, id
+        SELECT kind, id, asked_at
         FROM (
             SELECT 'order' AS kind, id,
                    COALESCE(rating_requested_at, created_at) AS asked_at
@@ -4984,6 +5064,49 @@ async def _select_pending_rating_order(conn: asyncpg.Connection, client_id: int)
         """,
         client_id,
     )
+
+
+async def _burn_warning_owner(
+    conn: asyncpg.Connection,
+    client_id: int,
+    *,
+    rating_asked_at: datetime | None,
+) -> asyncpg.Record | None:
+    """Предупреждение о сгорании, к которому относится «1» или «стоп» клиента.
+
+    Правило владельца (вопросы 5 и 17 брифа Р-15): ответ относится к последнему
+    письму, в котором клиента о чём-то спросили. Берётся самое позднее
+    предупреждение клиента (отвеченное или нет) — оно владелец ответа, если
+    заведено позже просьбы оценить работу (`rating_asked_at`, только для «1»)
+    и позже последнего промо (`promo_reengagements.last_sent_at`, если промо
+    уходило). Иначе — `None`, ответ идёт прежним веткам.
+    """
+    warning = await conn.fetchrow(
+        """
+        SELECT id, burn_date, amount, created_at, responded_at
+        FROM bonus_burn_warnings
+        WHERE client_id = $1
+        ORDER BY created_at DESC, burn_date DESC, id DESC
+        LIMIT 1
+        """,
+        client_id,
+    )
+    if warning is None:
+        return None
+    if rating_asked_at is not None and warning["created_at"] <= rating_asked_at:
+        return None
+    promo = await conn.fetchrow(
+        "SELECT last_variant_sent, last_sent_at FROM promo_reengagements WHERE client_id=$1",
+        client_id,
+    )
+    if (
+        promo is not None
+        and promo["last_variant_sent"] > 0
+        and promo["last_sent_at"] is not None
+        and warning["created_at"] <= promo["last_sent_at"]
+    ):
+        return None
+    return warning
 
 
 async def _process_rating_response(
