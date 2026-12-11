@@ -234,6 +234,7 @@ from crm import (
     send_with_rules,
     set_missing_messenger_logger,
 )
+from loyalty.burn_warning import due_burns, warning_window
 from loyalty.ledger import compute_state, next_burn
 from loyalty.store import LedgerLoadError, apply_manual_bonus, load_ledger, settle_client
 
@@ -371,6 +372,10 @@ ORDER_CLOSE_SNOOZE_CB_PREFIX = "order_close_snooze:"
 # Тот же префикс собирает кнопку в админ-боте — менять только вместе. Выключателя
 # здесь нет: кнопка появляется, только когда её включил админ-бот.
 AUTOCALL_CALLED_CB_PREFIX = "autocall_called:"
+# Предупреждение клиенту за 5 дней до сгорания бонусов, 15:00 МСК (Р-15,
+# ТЗ docs/plans/2026-12-11-бонусы-предупреждение.md). Выключено: задача только
+# отмечает запуск — после включения первый день пишет ровно «через 5 дней».
+BONUS_BURN_WARNINGS_ENABLED = _env_int("BONUS_BURN_WARNINGS_ENABLED", 0) == 1
 
 # env rules
 MIN_CASH = Decimal(os.getenv("MIN_CASH", "2500"))
@@ -603,6 +608,7 @@ pool: asyncpg.Pool | None = None
 daily_reports_task: asyncio.Task | None = None
 birthday_task: asyncio.Task | None = None
 bonus_correction_task: asyncio.Task | None = None
+bonus_burn_warning_task: asyncio.Task | None = None
 promo_task: asyncio.Task | None = None
 sent_retry_task: asyncio.Task | None = None
 
@@ -7122,6 +7128,8 @@ async def run_birthday_jobs() -> None:
 BONUS_CORRECTION_LETTERS_PER_DAY = 10
 BONUS_CORRECTION_EVENT = "bonus_correction"
 BONUS_CORRECTION_JOB = "bonus_correction_letters"
+BONUS_BURN_WARNING_EVENT = "bonus_burn_warning"
+BONUS_BURN_WARNING_JOB = "bonus_burn_warnings"
 
 
 def _bonus_correction_payload(
@@ -7248,6 +7256,141 @@ async def run_bonus_correction_letters() -> None:
         logger.info("%s already run today, skipping", BONUS_CORRECTION_JOB)
         return
     logger.info("%s: писем %s, остаток 0 — без письма %s", BONUS_CORRECTION_JOB, *result)
+
+
+async def _send_bonus_burn_warnings(
+    conn: asyncpg.Connection, now_utc: datetime, *, enabled: bool
+) -> tuple[int, int] | None:
+    """Письма «🔥 Бонусы сгорают» за 5 дней до сгорания (Р-15).
+
+    Раз в день. Даты сгорания, о которых пора писать, — от последнего запуска
+    (`warning_window`): обычный день и первый запуск — ровно «через 5 дней»,
+    после простоя бота — догон пропущенных дат, но не прошедших. Выключено —
+    запуск только отмечается: после включения окно идёт от вчерашнего дня.
+    По каждому клиенту своя транзакция: дожигаем истёкшее (`settle_client`),
+    порции к сгоранию — свежим расчётом журнала, «На счёте» — карточка (не ниже
+    0), сумма в письме — не больше карточки; карточка 0 — без письма. Про одну
+    дату пишем один раз: строка `bonus_burn_warnings` заводится вместе с письмом,
+    упала постановка — откатывается и строка. `None` — правил писем нет или
+    сегодня уже отработано; иначе (писем, клиентов без письма).
+    """
+    if notification_rules is None:
+        logger.warning("%s: правил писем нет, пропускаю", BONUS_BURN_WARNING_JOB)
+        return None
+    # События нет в правилах — падаем до отметок: иначе запуск отмечен без писем.
+    notification_rules.get_event(BONUS_BURN_WARNING_EVENT)
+    today = now_utc.astimezone(MOSCOW_TZ).date()
+    last_run = await conn.fetchval(
+        "SELECT last_run FROM daily_job_runs WHERE job_name = $1", BONUS_BURN_WARNING_JOB
+    )
+    last_run_day = last_run.astimezone(MOSCOW_TZ).date() if last_run is not None else None
+    if last_run_day is not None and last_run_day >= today:
+        return None
+    window = warning_window(last_run_day, today) if enabled else None
+    if window is None:
+        await _mark_daily_job_run(conn, BONUS_BURN_WARNING_JOB, now_utc)
+        return 0, 0
+    lo, hi = window
+    candidates = await conn.fetch(
+        """
+        SELECT c.id, c.birthday IS NOT NULL AS has_birthday
+        FROM clients c
+        WHERE NOT COALESCE(c.promo_opt_out, false)
+          AND COALESCE(c.notifications_enabled, true)
+          AND EXISTS (
+              SELECT 1 FROM bonus_transactions t
+              WHERE t.client_id = c.id
+                AND t.expires_at >= $1
+                AND t.expires_at < $2
+          )
+        ORDER BY c.id
+        """,
+        datetime.combine(lo, time.min, tzinfo=MOSCOW_TZ),
+        datetime.combine(hi + timedelta(days=1), time.min, tzinfo=MOSCOW_TZ),
+    )
+    sent = no_letter = 0
+    for client in candidates:
+        client_id = client["id"]
+        letters = 0
+        card_empty = False
+        try:
+            async with conn.transaction():
+                await settle_client(conn, client_id, now_utc)
+                rows = await load_ledger(conn, client_id)
+                burns = due_burns(
+                    rows, now_utc, window=window, has_birthday=client["has_birthday"]
+                )
+                card = await conn.fetchval(
+                    "SELECT COALESCE(bonus_balance, 0) FROM clients WHERE id = $1", client_id
+                )
+                card = max(int(card or 0), 0)
+                card_empty = bool(burns) and card == 0
+                for burn in burns if card > 0 else ():
+                    amount = min(burn.amount, card)
+                    warning_id = await conn.fetchval(
+                        """
+                        INSERT INTO bonus_burn_warnings (client_id, burn_date, amount, balance)
+                        VALUES ($1, $2, $3, $4)
+                        ON CONFLICT (client_id, burn_date) DO NOTHING
+                        RETURNING id
+                        """,
+                        client_id,
+                        burn.burn_date,
+                        amount,
+                        card,
+                    )
+                    if warning_id is None:
+                        continue  # про эту дату уже писали
+                    # Ошибку не глотаем: упала постановка — откатится и строка.
+                    outbox_id = await enqueue_notification(
+                        conn,
+                        notification_rules,
+                        event_key=BONUS_BURN_WARNING_EVENT,
+                        client_id=client_id,
+                        payload={
+                            "burn_date": burn.burn_date.strftime("%d.%m"),
+                            "burn_amount": _format_bonus_amount(amount),
+                            "total_bonus": _format_bonus_amount(card),
+                        },
+                    )
+                    await conn.execute(
+                        "UPDATE bonus_burn_warnings SET outbox_id = $2 WHERE id = $1",
+                        warning_id,
+                        outbox_id,
+                    )
+                    letters += 1
+        except LedgerLoadError as exc:
+            # Р-12 п. 6: журнал клиента не читается — клиента пропускаем.
+            logger.warning("%s: клиент %s пропущен: %s", BONUS_BURN_WARNING_JOB, client_id, exc)
+            continue
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "%s: клиент %s пропущен, письмо не поставлено: %s",
+                BONUS_BURN_WARNING_JOB,
+                client_id,
+                exc,
+            )
+            continue
+        sent += letters
+        if card_empty:
+            no_letter += 1
+    await _mark_daily_job_run(conn, BONUS_BURN_WARNING_JOB, now_utc)
+    return sent, no_letter
+
+
+async def run_bonus_burn_warnings() -> None:
+    if pool is None:
+        return
+    async with pool.acquire() as conn:
+        result = await _send_bonus_burn_warnings(
+            conn, datetime.now(timezone.utc), enabled=BONUS_BURN_WARNINGS_ENABLED
+        )
+    if result is None:
+        logger.info("%s already run today, skipping", BONUS_BURN_WARNING_JOB)
+        return
+    logger.info(
+        "%s: писем %s, карточка 0 — без письма %s", BONUS_BURN_WARNING_JOB, *result
+    )
 
 
 async def run_promo_reminders() -> None:
@@ -14874,7 +15017,7 @@ async def unknown(msg: Message, state: FSMContext):
     await msg.answer("Команда не распознана. Выберите действие на клавиатуре ниже.", reply_markup=kb)
 
 async def main():
-    global pool, daily_reports_task, birthday_task, bonus_correction_task, promo_task, wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task
+    global pool, daily_reports_task, birthday_task, bonus_correction_task, bonus_burn_warning_task, promo_task,wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task
     notification_rules = _load_notification_rules()
     pool = await asyncpg.create_pool(dsn=DB_DSN, min_size=1, max_size=5)
     dp["pool"] = pool
@@ -14911,6 +15054,10 @@ async def main():
     if bonus_correction_task is None:
         bonus_correction_task = asyncio.create_task(
             schedule_daily_job(11, 0, run_bonus_correction_letters, "bonus_correction_letters")
+        )
+    if bonus_burn_warning_task is None:
+        bonus_burn_warning_task = asyncio.create_task(
+            schedule_daily_job(15, 0, run_bonus_burn_warnings, "bonus_burn_warnings")
         )
     if promo_task is None:
         promo_task = asyncio.create_task(

@@ -180,6 +180,20 @@
       ]
     },
     {
+      "key": "bonus_burn_warning",
+      "name": "Предупреждение о сгорании бонусов за 5 дней (15:00 МСК)",
+      "recipient": "client",
+      "timing": {
+        "delay_minutes": 0
+      },
+      "template": "🔥 Бонусы сгорают\n{{burn_date}} сгорят {{burn_amount}} бонусов.\nНа счёте: {{total_bonus}}.\nОтветьте 1 — перезвоним и запишем на уборку, химчистку или стирку ковров.",
+      "variables": [
+        "burn_date",
+        "burn_amount",
+        "total_bonus"
+      ]
+    },
+    {
       "key": "order_changed_notify_master",
       "name": "Изменение заказа (уведомление мастеру)",
       "recipient": "master",
