@@ -8,10 +8,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 from adminbot.amo import ids
+from adminbot.autocall.leads import PROMO_TAG
 from adminbot.promo_callback.sync import (
     MODE_LIVE, MODE_REHEARSAL, PromoCallback, PromoCallbackState, PromoCallbackSync,
     deal_name, note_text)
@@ -28,6 +29,12 @@ def _callback(callback_id: int, *, phone: str = "+79601861067", name: Optional[s
                          response_text=text, created_at=CREATED,
                          client_id=100 if source == "client" else None,
                          lead_id=None if source == "client" else 500)
+
+
+def _burn_callback(callback_id: int, *, amount: int = 1500) -> PromoCallback:
+    """Отклик «1» на предупреждение о сгорании (ТЗ 2026-12-11, задача 4)."""
+    return replace(_callback(callback_id), kind="burn_warning", burn_amount=amount,
+                   burn_date=date(2027, 1, 16))
 
 
 def _contact(contact_id: int, *phones: str) -> dict:
@@ -432,3 +439,48 @@ def test_done_text_for_lead_without_name_and_time():
 
     assert lines[1] == "без имени · +79601861067"
     assert lines[2] == "Лид ответил «1.»"
+
+
+# --- предупреждение о сгорании бонусов (ТЗ 2026-12-11, задача 4) ---
+
+def test_burn_warning_deal_name():
+    assert deal_name(_burn_callback(1)) == "Сгорание бонусов — Ирина"
+
+
+def test_burn_warning_note_text():
+    assert note_text(_burn_callback(1)) == (
+        "🤖 Клиент ответил «1» на предупреждение 23.09 12:05: "
+        "1 500 бонусов сгорят 16.01. Клиент из бота.")
+
+
+def test_burn_warning_done_text():
+    lines = done_text(_burn_callback(1, amount=200), 777, base_url=AMO_URL).splitlines()
+
+    assert lines[0] == "Сгорание бонусов: завёл сделку, автозвонок подхватит."
+    assert lines[2] == "Клиент ответил «1» на предупреждение: 200 бонусов сгорят 16.01 23.09 12:05"
+    assert lines[1] == "Ирина · +79601861067"
+    assert lines[3] == f"{AMO_URL}/leads/detail/777"
+
+
+def test_promo_texts_unchanged():
+    callback = _callback(1)
+    assert callback.kind == "promo"
+
+    assert deal_name(callback) == "Отклик на промо — Ирина"
+    assert note_text(callback) == "🤖 Клиент ответил «1» на промо 23.09 12:05. Клиент из бота."
+    lines = done_text(callback, 777, base_url=AMO_URL).splitlines()
+    assert lines[0] == "Отклик на промо: завёл сделку, автозвонок подхватит."
+    assert lines[2] == "Клиент ответил «1» 23.09 12:05"
+
+
+async def test_tag_unchanged_for_burn_warning():
+    source, store, amo, letters = MemorySource(), MemoryStore(), FakeAmo(), Letters()
+    sync = await _armed(source, store, amo, letters)
+    source.add(_burn_callback(1))
+
+    assert await sync.tick() == 1
+
+    [lead] = amo.calls_of("create_lead")
+    assert lead["name"] == "Сгорание бонусов — Ирина"
+    assert lead["tags"] == [PROMO_TAG]
+    assert store.state(1).status == "queued"

@@ -8,7 +8,7 @@
 """
 
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -24,6 +24,13 @@ pytestmark = pytest.mark.skipif(not TEST_DB_DSN, reason="TEST_DB_DSN не зад
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = sorted((ROOT / "migrations").glob("*.sql"))
 BOT_MIGRATION = ROOT.parent / "app" / "migrations" / "0015_promo_callbacks.sql"
+BURN_COLUMNS = """
+    ALTER TABLE public.promo_callbacks
+        ADD COLUMN kind text NOT NULL DEFAULT 'promo'
+            CHECK (kind IN ('promo', 'burn_warning')),
+        ADD COLUMN burn_amount integer,
+        ADD COLUMN burn_date date
+"""
 
 CREATED = datetime(2026, 9, 23, 9, 5, tzinfo=timezone.utc)
 
@@ -37,6 +44,9 @@ async def pool():
             await conn.execute(migration.read_text())
         await conn.execute("DROP TABLE IF EXISTS public.promo_callbacks")
         await conn.execute(BOT_MIGRATION.read_text())
+        # Столбцы предупреждения о сгорании — как в миграции рабочего бота
+        # по ТЗ 2026-12-11, задача 2 (её файла ещё нет: пишет другой исполнитель).
+        await conn.execute(BURN_COLUMNS)
     try:
         yield pool
     finally:
@@ -77,6 +87,29 @@ async def test_source_reads_callbacks_after_id_in_order(pool):
     assert [row.id for row in await source.after(0, 1)] == [first]            # предел
     assert [row.id for row in await source.by_ids([second, first, 999])] == [first, second]
     assert await source.by_ids([]) == []
+
+
+async def test_store_reads_burn_columns(pool):
+    """Отклик на предупреждение о сгорании (ТЗ 2026-12-11, задача 4)."""
+    source = PgPromoCallbackSource(pool)
+    promo = await _insert(pool)
+    async with pool.acquire() as conn:
+        burn = await conn.fetchval(
+            """
+            INSERT INTO public.promo_callbacks
+                (source, client_id, phone, name, response_text, created_at,
+                 kind, burn_amount, burn_date)
+            VALUES ('client', 100, '+79601861067', 'Ирина', '1', $1,
+                    'burn_warning', 200, $2) RETURNING id
+            """, CREATED, date(2027, 1, 16))
+
+    rows = {row.id: row for row in await source.by_ids([promo, burn])}
+
+    assert (rows[burn].kind, rows[burn].burn_amount, rows[burn].burn_date) == (
+        "burn_warning", 200, date(2027, 1, 16))
+    assert (rows[promo].kind, rows[promo].burn_amount, rows[promo].burn_date) == (
+        "promo", None, None)
+    assert [row.kind for row in await source.after(promo, 100)] == ["burn_warning"]
 
 
 # --- своё состояние ---

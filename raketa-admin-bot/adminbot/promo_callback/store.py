@@ -14,7 +14,8 @@ import asyncpg
 
 from adminbot.promo_callback.sync import PromoCallback, PromoCallbackState
 
-_CALLBACK_COLUMNS = "id, source, client_id, lead_id, phone, name, response_text, created_at"
+_CALLBACK_COLUMNS = ("id, source, client_id, lead_id, phone, name, response_text, created_at, "
+                     "kind, burn_amount, burn_date")
 
 # Поля строки состояния, которые цикл вправе менять. Имя поля попадает в текст
 # запроса, поэтому — только из этого списка.
@@ -25,7 +26,8 @@ def _callback_from_row(row: asyncpg.Record) -> PromoCallback:
     return PromoCallback(id=row["id"], source=row["source"], phone=row["phone"],
                          name=row["name"], response_text=row["response_text"],
                          created_at=row["created_at"], client_id=row["client_id"],
-                         lead_id=row["lead_id"])
+                         lead_id=row["lead_id"], kind=row["kind"],
+                         burn_amount=row["burn_amount"], burn_date=row["burn_date"])
 
 
 def _state_from_row(row: asyncpg.Record) -> PromoCallbackState:

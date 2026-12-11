@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from adminbot.amo.fields import MOSCOW_TZ
 from adminbot.phone import for_owner
-from adminbot.promo_callback.sync import deal_name
+from adminbot.promo_callback.sync import KIND_BURN_WARNING, burn_phrase, deal_name
 from adminbot.tg.cards import mark_rehearsal
 
 
@@ -40,10 +40,17 @@ def done_text(callback: Any, lead_id: int, *, base_url: str) -> str:
     created_at = getattr(callback, "created_at", None)
     when = (" " + created_at.astimezone(MOSCOW_TZ).strftime("%d.%m %H:%M")
             if created_at is not None else "")
+    if getattr(callback, "kind", None) == KIND_BURN_WARNING:
+        # Отклик на предупреждение о сгорании бонусов (ТЗ 2026-12-11, задача 4).
+        head = "Сгорание бонусов: завёл сделку, автозвонок подхватит."
+        answered = f"{who} ответил «{answer}» на предупреждение: {burn_phrase(callback)}{when}"
+    else:
+        head = "Отклик на промо: завёл сделку, автозвонок подхватит."
+        answered = f"{who} ответил «{answer}»{when}"
     return "\n".join([
-        "Отклик на промо: завёл сделку, автозвонок подхватит.",
+        head,
         f"{name} · {for_owner(callback.phone)}",
-        f"{who} ответил «{answer}»{when}",
+        answered,
         _deal_url(base_url, lead_id),
     ])
 

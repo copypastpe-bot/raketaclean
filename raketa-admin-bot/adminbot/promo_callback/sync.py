@@ -8,7 +8,9 @@
 2. находит контакт по телефону или заводит новый;
 3. заводит сделку «Отклик на промо — <имя>» в «Новом лиде» воронки 1 с тегом
    «Отклик на промо» и сразу запоминает её номер — повтор после сбоя
-   продолжает с места и вторую сделку не заводит;
+   продолжает с места и вторую сделку не заводит; на «1» в ответ на
+   предупреждение о сгорании бонусов (`kind='burn_warning'`, ТЗ 2026-12-11)
+   сделка называется «Сгорание бонусов — <имя>», тег тот же;
 4. пишет в сделку примечание, что ответил клиент и когда.
 
 Дальше сделку ведёт автозвонок сам — он берёт сделки с этим тегом наравне с
@@ -26,13 +28,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Awaitable, Callable, Optional, Protocol, Sequence
 
 from adminbot.amo import ids
 from adminbot.amo.fields import MOSCOW_TZ, contact_phones
 from adminbot.autocall.leads import PROMO_TAG
 from adminbot.phone import last10, mask
+from adminbot.sync.backlog import money
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +62,11 @@ OPEN_STATUSES = (STATUS_NEW, STATUS_LEAD_CREATED)
 # Имя контакта, если в карточке бота имени нет, — как у остальных движков.
 FALLBACK_NAME = "Клиент"
 
+# Вид заявки (`public.promo_callbacks.kind`): отклик на промо или «1» на
+# предупреждение о сгорании бонусов (ТЗ 2026-12-11, задача 4).
+KIND_PROMO = "promo"
+KIND_BURN_WARNING = "burn_warning"
+
 
 @dataclass(frozen=True)
 class PromoCallback:
@@ -72,6 +80,9 @@ class PromoCallback:
     created_at: Optional[datetime] = None
     client_id: Optional[int] = None
     lead_id: Optional[int] = None
+    kind: str = KIND_PROMO             # 'promo' | 'burn_warning'
+    burn_amount: Optional[int] = None  # только у 'burn_warning': сколько сгорит
+    burn_date: Optional[date] = None   # и когда (дата по Москве)
 
 
 @dataclass(frozen=True)
@@ -112,8 +123,16 @@ class PromoCallbackStore(Protocol):
 
 
 def deal_name(callback: PromoCallback) -> str:
-    """Название сделки — «Отклик на промо — <имя>» (принято координатором, п.1)."""
+    """Название сделки — «Отклик на промо — <имя>» (принято координатором, п.1);
+    у отклика на предупреждение — «Сгорание бонусов — <имя>» (ТЗ 2026-12-11)."""
+    if callback.kind == KIND_BURN_WARNING:
+        return f"Сгорание бонусов — {_name(callback)}"
     return f"Отклик на промо — {_name(callback)}"
+
+
+def burn_phrase(callback: PromoCallback) -> str:
+    """«1 500 бонусов сгорят 16.01» — что было в предупреждении о сгорании."""
+    return f"{money(callback.burn_amount)} бонусов сгорят {callback.burn_date:%d.%m}"
 
 
 def note_text(callback: PromoCallback) -> str:
@@ -122,6 +141,10 @@ def note_text(callback: PromoCallback) -> str:
     when = (callback.created_at.astimezone(MOSCOW_TZ).strftime("%d.%m %H:%M")
             if callback.created_at is not None else "")
     who = "Клиент" if callback.source == "client" else "Лид"
+    if callback.kind == KIND_BURN_WARNING:
+        head = f"🤖 Клиент ответил «{answer}» на предупреждение"
+        head = f"{head} {when}" if when else head
+        return f"{head}: {burn_phrase(callback)}. {who} из бота."
     head = f"🤖 Клиент ответил «{answer}» на промо"
     return f"{head} {when}. {who} из бота." if when else f"{head}. {who} из бота."
 
