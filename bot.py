@@ -4869,7 +4869,7 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
             warning = await _burn_warning_owner(
                 conn,
                 client["id"],
-                rating_order=rating_order if is_interest else None,
+                compare_rating=is_interest,
             )
             if warning is not None:
                 if warning["responded_at"] is not None:
@@ -5080,17 +5080,18 @@ async def _burn_warning_owner(
     conn: asyncpg.Connection,
     client_id: int,
     *,
-    rating_order: asyncpg.Record | None,
+    compare_rating: bool,
 ) -> asyncpg.Record | None:
     """Предупреждение о сгорании, к которому относится «1» или «стоп» клиента.
 
     Правило владельца (вопросы 5 и 17 брифа Р-15): ответ относится к последнему
     письму, в котором клиента о чём-то спросили. Письмом считается только
     ушедшее — `notification_outbox` со статусом `sent`, время — его `sent_at`
-    (Р-18 п. 1). Берётся самое позднее ушедшее предупреждение клиента
-    (отвеченное или нет) — оно владелец ответа, если ушло позже просьбы оценить
-    работу `rating_order` (только для «1»; не ушла — не сравниваем) и позже
-    последнего промо (`promo_reengagements.last_sent_at`, если промо уходило).
+    (Р-18 п. 1 и 4). Берётся самое позднее ушедшее предупреждение клиента
+    (отвеченное или нет) — оно владелец ответа, если ушло позже самой поздней
+    ушедшей просьбы об оценке по всем работам клиента, ждущим оценки (только
+    для «1» — `compare_rating`; ни одна не ушла — не сравниваем), и позже самого
+    позднего ушедшего письма промо (ни одно не ушло — не сравниваем).
     Иначе — `None`, ответ идёт прежним веткам.
     """
     warning = await conn.fetchrow(
@@ -5107,30 +5108,50 @@ async def _burn_warning_owner(
     )
     if warning is None:
         return None
-    if rating_order is not None:
+    if compare_rating:
+        # Работы, ждущие оценки, — те же, что рассматривает
+        # `_select_pending_rating_order` (условия перенесены из её запроса).
         rating_sent_at = await conn.fetchval(
             """
-            SELECT MAX(sent_at)
-            FROM notification_outbox
-            WHERE event_key = $1
-              AND status = 'sent'
-              AND payload->>'order_id' = $2
+            SELECT MAX(o.sent_at)
+            FROM (
+                SELECT $2::text AS event_key, id
+                FROM orders
+                WHERE client_id = $1
+                  AND rating_score IS NULL
+                  AND created_at >= NOW() - INTERVAL '30 days'
+                UNION ALL
+                SELECT $3::text AS event_key, id
+                FROM cleaning_orders
+                WHERE client_id = $1
+                  AND rating_score IS NULL
+                  AND rating_requested_at IS NOT NULL
+                  AND deleted_at IS NULL
+                  AND created_at >= NOW() - INTERVAL '30 days'
+            ) AS candidates
+            JOIN notification_outbox o
+              ON o.event_key = candidates.event_key
+             AND o.payload->>'order_id' = candidates.id::text
+            WHERE o.status = 'sent'
             """,
-            _RATING_REMINDER_EVENTS[rating_order["kind"]],
-            str(rating_order["id"]),
+            client_id,
+            _RATING_REMINDER_EVENTS["order"],
+            _RATING_REMINDER_EVENTS["cleaning"],
         )
         if rating_sent_at is not None and warning["sent_at"] <= rating_sent_at:
             return None
-    promo = await conn.fetchrow(
-        "SELECT last_variant_sent, last_sent_at FROM promo_reengagements WHERE client_id=$1",
+    # Письма промо-рассылки (`_process_promo_stage`) — ключи `promo_reengage_*`.
+    promo_sent_at = await conn.fetchval(
+        """
+        SELECT MAX(sent_at)
+        FROM notification_outbox
+        WHERE client_id = $1
+          AND starts_with(event_key, 'promo_reengage_')
+          AND status = 'sent'
+        """,
         client_id,
     )
-    if (
-        promo is not None
-        and promo["last_variant_sent"] > 0
-        and promo["last_sent_at"] is not None
-        and warning["sent_at"] <= promo["last_sent_at"]
-    ):
+    if promo_sent_at is not None and warning["sent_at"] <= promo_sent_at:
         return None
     return warning
 

@@ -12,7 +12,9 @@
 
 «Последнее письмо» — по факту отправки (Р-18, круг правок 1): предупреждение и
 просьба об оценке участвуют, только если их письмо ушло (`notification_outbox`
-со статусом `sent`), и своим `sent_at`.
+со статусом `sent`), и своим `sent_at`. Круг правок 2 (Р-18 п. 1 и 4): просьба
+об оценке — самое позднее ушедшее письмо по всем работам клиента, ждущим оценки;
+промо — самое позднее ушедшее письмо промо, а не время постановки в очередь.
 
 Живая база, как в tests/test_promo_inbound.py: DSN в TEST_DB_DSN, без него тесты
 пропускаются. Таблицы клиентов, промо и заказов — урезанные копии боевых в своей
@@ -71,7 +73,9 @@ CREATE TABLE cleaning_orders (
     id serial PRIMARY KEY,
     client_id integer,
     rating_score smallint,
+    rating_comment text,
     rating_requested_at timestamptz,
+    rating_replied_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT NOW(),
     deleted_at timestamptz
 );
@@ -166,18 +170,23 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def _rating_letter(self, order_id: int, *, requested_at: datetime,
-                             sent_at: datetime | None) -> None:
-        """Просьба оценить заказ химчистки — как её ставит `_enqueue_order_completed_notification`."""
-        await self._letter("order_rating_reminder", {"order_id": order_id},
+                             sent_at: datetime | None,
+                             event_key: str = "order_rating_reminder") -> None:
+        """Просьба оценить работу — как её ставит `_enqueue_order_completed_notification`
+        (химчистка) или `cleaning/handlers.py` (уборка, `cleaning_order_rating_reminder`)."""
+        await self._letter(event_key, {"order_id": order_id},
                            queued_at=requested_at, sent_at=sent_at)
 
-    async def _promo(self, *, sent_at: datetime) -> None:
+    async def _promo(self, *, queued_at: datetime, sent_at: datetime | None) -> None:
+        """Промо, как его ставит `_process_promo_stage`: `last_sent_at` — момент постановки
+        письма в очередь; само письмо `promo_reengage_first` — ушло (`sent_at`) или ждёт."""
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO promo_reengagements (client_id, last_variant_sent, last_sent_at) "
                 "VALUES ($1, 1, $2)",
-                self.client_id, sent_at,
+                self.client_id, queued_at,
             )
+        await self._letter("promo_reengage_first", {}, queued_at=queued_at, sent_at=sent_at)
 
     async def _order_awaiting_rating(self, *, requested_at: datetime) -> int:
         async with self.pool.acquire() as conn:
@@ -186,6 +195,18 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
                 "VALUES ($1, $2, $3) RETURNING id",
                 self.client_id, _ago(5), requested_at,
             )
+
+    async def _cleaning_awaiting_rating(self, *, requested_at: datetime) -> int:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "INSERT INTO cleaning_orders (client_id, created_at, rating_requested_at) "
+                "VALUES ($1, $2, $3) RETURNING id",
+                self.client_id, _ago(5), requested_at,
+            )
+
+    async def _cleaning_rating(self, cleaning_id: int):
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval("SELECT rating_score FROM cleaning_orders WHERE id=$1", cleaning_id)
 
     async def _callbacks(self) -> list:
         async with self.pool.acquire() as conn:
@@ -292,7 +313,7 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
         self.enqueue.assert_not_awaited()                           # оценки не было
 
     async def test_warning_after_promo_wins(self):
-        await self._promo(sent_at=_ago(3))
+        await self._promo(queued_at=_ago(3), sent_at=_ago(3))
         await self._warning(date(2027, 1, 16), 200, created_at=_ago(1), sent_at=_ago(1))
 
         handled = await bot.handle_wahelp_inbound(_payload("1"))
@@ -304,7 +325,7 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_promo_after_warning_wins(self):
         await self._warning(date(2027, 1, 16), 200, created_at=_ago(3), sent_at=_ago(3))
-        await self._promo(sent_at=_ago(1))
+        await self._promo(queued_at=_ago(1), sent_at=_ago(1))
 
         handled = await bot.handle_wahelp_inbound(_payload("1"))
 
@@ -340,7 +361,7 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
     # --- без предупреждений ---
 
     async def test_promo_flow_unchanged_without_warning(self):
-        await self._promo(sent_at=_ago(3))
+        await self._promo(queued_at=_ago(3), sent_at=_ago(3))
 
         handled = await bot.handle_wahelp_inbound(_payload("1"))
 
@@ -407,7 +428,7 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsent_warning_stop_goes_to_promo(self):
         """Неотвеченное промо, после него предупреждение, но не ушедшее — «стоп» идёт промо."""
-        await self._promo(sent_at=_ago(3))
+        await self._promo(queued_at=_ago(3), sent_at=_ago(3))
         await self._warning(date(2027, 1, 16), 200, created_at=_ago(1), sent_at=None)
 
         handled = await bot.handle_wahelp_inbound(_payload("Стоп"))
@@ -422,6 +443,75 @@ class BurnWarningInboundTests(unittest.IsolatedAsyncioTestCase):
         warning = (await self._warnings())[0]
         self.assertIsNone(warning["responded_at"])
         self.assertIsNone(warning["response_kind"])
+
+    # --- круг правок 2 (Р-18 п. 1 и 4) ---
+
+    async def test_rating_sent_for_older_work_wins(self):
+        """Работа A проведена D-1 10:00, её просьба ушла D 10:00; работа B проведена
+        D 09:00, её просьба ещё в очереди; предупреждение ушло D-1 15:00; «1» в D 11:00 —
+        на просьбу по A. Последним письмом с вопросом была просьба, «1» это оценка."""
+        now = datetime.now(timezone.utc)
+        older = await self._order_awaiting_rating(requested_at=now - timedelta(hours=25))
+        await self._rating_letter(older, requested_at=now - timedelta(hours=25),
+                                  sent_at=now - timedelta(hours=1))
+        newer = await self._order_awaiting_rating(requested_at=now - timedelta(hours=2))
+        await self._rating_letter(newer, requested_at=now - timedelta(hours=2), sent_at=None)
+        await self._warning(date(2027, 1, 16), 200, created_at=now - timedelta(hours=20),
+                            sent_at=now - timedelta(hours=20))
+
+        handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        # Оценку ставит прежняя ветка — одной из работ (её выбирает `_select_pending_rating_order`).
+        self.assertEqual({await self._order_rating(older), await self._order_rating(newer)}, {1, None})
+        self.assertEqual(self.enqueue.await_args.kwargs["event_key"], "order_rating_response_low_client")
+        self.assertEqual(await self._callbacks(), [])
+        self.assertIsNone((await self._warnings())[0]["responded_at"])
+
+    async def test_cleaning_rating_letter_after_warning_wins(self):
+        """То же, что `test_rating_letter_after_warning_wins`, но работа — уборка."""
+        done = _ago(2)
+        cleaning_id = await self._cleaning_awaiting_rating(requested_at=done)
+        await self._warning(date(2027, 1, 16), 200,
+                            created_at=done + timedelta(hours=1), sent_at=done + timedelta(hours=1))
+        await self._rating_letter(cleaning_id, requested_at=done, sent_at=done + timedelta(days=1),
+                                  event_key="cleaning_order_rating_reminder")
+
+        handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._cleaning_rating(cleaning_id), 1)
+        self.assertEqual(self.enqueue.await_args.kwargs["payload"]["kind"], "cleaning")
+        self.assertEqual(await self._callbacks(), [])
+        self.assertIsNone((await self._warnings())[0]["responded_at"])
+
+    async def test_promo_sent_after_warning_wins_despite_earlier_enqueue(self):
+        """Промо поставлено в очередь раньше предупреждения, но из-за лимита дня ушло
+        позже него — последним письмом с вопросом было промо, «1» его."""
+        await self._warning(date(2027, 1, 16), 200, created_at=_ago(2), sent_at=_ago(2))
+        await self._promo(queued_at=_ago(3), sent_at=_ago(1))
+
+        handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        rows = await self._callbacks()
+        self.assertEqual([r["kind"] for r in rows], ["promo"])
+        self.assertEqual((await self._promo_state())["response_kind"], "interest")
+        self.assertIsNone((await self._warnings())[0]["responded_at"])
+
+    async def test_promo_enqueued_not_sent_warning_wins(self):
+        """Промо поставлено в очередь после предупреждения, но не ушло — клиент его не
+        видел, последним письмом с вопросом было предупреждение."""
+        await self._warning(date(2027, 1, 16), 200, created_at=_ago(2), sent_at=_ago(2))
+        await self._promo(queued_at=_ago(1), sent_at=None)
+
+        handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        rows = await self._callbacks()
+        self.assertEqual([r["kind"] for r in rows], ["burn_warning"])
+        self.assertIsNone((await self._promo_state())["responded_at"])
+        self.assertEqual((await self._warnings())[0]["response_kind"], "interest")
 
 
 if __name__ == "__main__":
