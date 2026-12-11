@@ -32,6 +32,7 @@ from unittest import mock
 import asyncpg
 
 import bot
+from notifications.outbox import ensure_notification_schema
 
 TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
 MIGRATION_SQL = (
@@ -203,6 +204,9 @@ class PromoInboundRealDbTests(unittest.IsolatedAsyncioTestCase):
             # Ровно та же миграция, что применяет владелец на проде.
             await admin.execute(MIGRATION_SQL)
             await admin.execute(BURN_WARNINGS_MIGRATION_SQL)
+            # Предупреждение о сгорании участвует, только если его письмо ушло, —
+            # обработчик смотрит очередь писем (Р-18, круг правок 1 ТЗ 2026-12-11).
+            await ensure_notification_schema(admin)
         finally:
             await admin.close()
         self.pool = await asyncpg.create_pool(

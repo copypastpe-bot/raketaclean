@@ -4863,12 +4863,13 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
         # «1» и «стоп» на предупреждение о сгорании бонусов (Р-15, ТЗ
         # docs/plans/2026-12-11-бонусы-предупреждение.md, задача 3): ответ
         # относится к последнему письму с вопросом — предупреждение забирает его,
-        # только если пришло позже просьбы об оценке и позже промо.
+        # только если ушло позже просьбы об оценке и позже промо (по факту
+        # отправки, Р-18).
         if is_interest or is_stop:
             warning = await _burn_warning_owner(
                 conn,
                 client["id"],
-                rating_asked_at=rating_order["asked_at"] if is_interest and rating_order else None,
+                rating_order=rating_order if is_interest else None,
             )
             if warning is not None:
                 if warning["responded_at"] is not None:
@@ -5066,35 +5067,60 @@ async def _select_pending_rating_order(conn: asyncpg.Connection, client_id: int)
     )
 
 
+# Письмо-просьба оценить работу по её виду: в очереди писем у него
+# `payload.order_id` — номер работы (`_enqueue_order_completed_notification`,
+# cleaning/handlers.py `_enqueue_cleaning_completed_notifications`).
+_RATING_REMINDER_EVENTS = {
+    "order": "order_rating_reminder",
+    "cleaning": "cleaning_order_rating_reminder",
+}
+
+
 async def _burn_warning_owner(
     conn: asyncpg.Connection,
     client_id: int,
     *,
-    rating_asked_at: datetime | None,
+    rating_order: asyncpg.Record | None,
 ) -> asyncpg.Record | None:
     """Предупреждение о сгорании, к которому относится «1» или «стоп» клиента.
 
     Правило владельца (вопросы 5 и 17 брифа Р-15): ответ относится к последнему
-    письму, в котором клиента о чём-то спросили. Берётся самое позднее
-    предупреждение клиента (отвеченное или нет) — оно владелец ответа, если
-    заведено позже просьбы оценить работу (`rating_asked_at`, только для «1»)
-    и позже последнего промо (`promo_reengagements.last_sent_at`, если промо
-    уходило). Иначе — `None`, ответ идёт прежним веткам.
+    письму, в котором клиента о чём-то спросили. Письмом считается только
+    ушедшее — `notification_outbox` со статусом `sent`, время — его `sent_at`
+    (Р-18 п. 1). Берётся самое позднее ушедшее предупреждение клиента
+    (отвеченное или нет) — оно владелец ответа, если ушло позже просьбы оценить
+    работу `rating_order` (только для «1»; не ушла — не сравниваем) и позже
+    последнего промо (`promo_reengagements.last_sent_at`, если промо уходило).
+    Иначе — `None`, ответ идёт прежним веткам.
     """
     warning = await conn.fetchrow(
         """
-        SELECT id, burn_date, amount, created_at, responded_at
-        FROM bonus_burn_warnings
-        WHERE client_id = $1
-        ORDER BY created_at DESC, burn_date DESC, id DESC
+        SELECT w.id, w.burn_date, w.amount, w.responded_at, o.sent_at
+        FROM bonus_burn_warnings w
+        JOIN notification_outbox o ON o.id = w.outbox_id
+        WHERE w.client_id = $1
+          AND o.status = 'sent'
+        ORDER BY o.sent_at DESC, w.burn_date DESC, w.id DESC
         LIMIT 1
         """,
         client_id,
     )
     if warning is None:
         return None
-    if rating_asked_at is not None and warning["created_at"] <= rating_asked_at:
-        return None
+    if rating_order is not None:
+        rating_sent_at = await conn.fetchval(
+            """
+            SELECT MAX(sent_at)
+            FROM notification_outbox
+            WHERE event_key = $1
+              AND status = 'sent'
+              AND payload->>'order_id' = $2
+            """,
+            _RATING_REMINDER_EVENTS[rating_order["kind"]],
+            str(rating_order["id"]),
+        )
+        if rating_sent_at is not None and warning["sent_at"] <= rating_sent_at:
+            return None
     promo = await conn.fetchrow(
         "SELECT last_variant_sent, last_sent_at FROM promo_reengagements WHERE client_id=$1",
         client_id,
@@ -5103,7 +5129,7 @@ async def _burn_warning_owner(
         promo is not None
         and promo["last_variant_sent"] > 0
         and promo["last_sent_at"] is not None
-        and warning["created_at"] <= promo["last_sent_at"]
+        and warning["sent_at"] <= promo["last_sent_at"]
     ):
         return None
     return warning
