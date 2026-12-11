@@ -24,13 +24,7 @@ pytestmark = pytest.mark.skipif(not TEST_DB_DSN, reason="TEST_DB_DSN не зад
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = sorted((ROOT / "migrations").glob("*.sql"))
 BOT_MIGRATION = ROOT.parent / "app" / "migrations" / "0015_promo_callbacks.sql"
-BURN_COLUMNS = """
-    ALTER TABLE public.promo_callbacks
-        ADD COLUMN kind text NOT NULL DEFAULT 'promo'
-            CHECK (kind IN ('promo', 'burn_warning')),
-        ADD COLUMN burn_amount integer,
-        ADD COLUMN burn_date date
-"""
+BURN_MIGRATION = ROOT.parent / "app" / "migrations" / "0020_bonus_burn_warnings.sql"
 
 CREATED = datetime(2026, 9, 23, 9, 5, tzinfo=timezone.utc)
 
@@ -43,15 +37,16 @@ async def pool():
         for migration in MIGRATIONS:
             await conn.execute(migration.read_text())
         await conn.execute("DROP TABLE IF EXISTS public.promo_callbacks")
+        await conn.execute("DROP TABLE IF EXISTS public.bonus_burn_warnings")
         await conn.execute(BOT_MIGRATION.read_text())
-        # Столбцы предупреждения о сгорании — как в миграции рабочего бота
-        # по ТЗ 2026-12-11, задача 2 (её файла ещё нет: пишет другой исполнитель).
-        await conn.execute(BURN_COLUMNS)
+        # Столбцы предупреждения о сгорании — из миграции рабочего бота 0020 (ТЗ 2026-12-11).
+        await conn.execute(BURN_MIGRATION.read_text())
     try:
         yield pool
     finally:
         async with pool.acquire() as conn:
             await conn.execute("DROP TABLE IF EXISTS public.promo_callbacks")
+            await conn.execute("DROP TABLE IF EXISTS public.bonus_burn_warnings")
         await pool.close()
 
 
