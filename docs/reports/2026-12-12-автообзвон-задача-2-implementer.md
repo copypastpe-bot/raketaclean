@@ -188,3 +188,105 @@ Python 3.10 локально нет. Поиск признаков 3.11 (`Except
 - `CLAUDE.md` в корне и `raketa-admin-bot/CLAUDE.md`: в них `pbx.py` указан в 584 строки (теперь 631),
   `main.py` — в 1568 (теперь 1614).
 - `.env.example` админ-бота по-прежнему без `LEADCALL_*` (отмечено ещё в задаче 1).
+
+## Круг 0 (решения координатора по сомнениям 1–3)
+
+HEAD перед кругом: `4ed1f82` (сверено).
+
+### Что изменено
+
+1. **Сбой создания автоинформатора теперь бывает двух видов** (`adminbot/leadcall/engine.py`, `adminbot/autocall/pbx.py`).
+   - АТС ответила ошибкой (`PbxError`) или сбой у нас (например, нет файла записи): строка `failed`, как в ТЗ.
+   - Ответа нет (`asyncio.TimeoutError`, `TimeoutError`, любая `aiohttp.ClientError`): строка остаётся `dialing`
+     без `informer_id`, в журнале предупреждение. На следующем проходе работает правило 3: `find_by_name`;
+     автоинформатор нашёлся — звонок доводится, не нашёлся — `failed` «звонок не создан».
+   - Чтобы 5xx шёл в «ответа нет», `call_api` при ответе 5xx бросает `aiohttp.ClientResponseError`
+     (`raise_for_status`), а не пытается читать тело. Остальные ответы разбираются как раньше.
+   - Карта `pbx.py.map.md` пересчитана: файл стал на 5 строк длиннее.
+2. **Запись робота в истории** (`adminbot/leadcall/informer.py`, `digit_from_history`). Засчитываются только две формы,
+   обе с `accountcode == "outbound"` и `gateway`, оканчивающимся на номер обзвона:
+   - (а) `caller_id_number == "0000"` и последние 10 цифр `destination_number` равны телефону;
+   - (б) последние 10 цифр `caller_id_number` равны телефону и `destination_number` пуст.
+
+   Звонок автозвонка (`caller_id_number=100`) и входящий от лида больше не засчитываются.
+3. **`App.close`** (`adminbot/main.py`, 6 строк) закрывает клиент АТС автообзвона. Он берётся у движка звонков,
+   шага цикла: `self.leadcall.ticks[i].__self__.informer.pbx`, по тому же образцу, что строка про клиент автозвонка
+   выше. Выбрал этот путь, потому что он меньше. Взять клиент автозвонка не получится: его может не быть
+   (автозвонок выключен) или он может оказаться `MemoryPbx` (репетиция), а вынести его наружу значит править
+   `_build_autocall`, `build_app` и `App`. Карта `main.py.map.md` пересчитана, все 56 строк сверены с файлом.
+
+Новые тесты:
+- `tests/test_leadcall_informer.py`: `test_autocall_and_incoming_on_trunk_ignored`. В нём запись автозвонка
+  нарочно с `accountcode=outbound`, чтобы проверить именно условие на `caller_id_number`; входящий звонок
+  с пустым `destination_number`, чтобы проверить именно условие на `accountcode`.
+- `tests/test_leadcall_informer.py`: `test_call_api_5xx_is_network_failure_not_pbx_error`.
+- `tests/test_leadcall_engine.py`: `test_create_timeout_keeps_dialing_and_finds_by_name` с двумя вариантами,
+  таймаут и `ServerDisconnectedError`. Сценарий: строка `dialing` без id → поиск по имени находит → доведена
+  до `no_answer`, второго `create` нет, автоинформатор удалён.
+- `tests/test_main_resilience.py`: `test_close_closes_leadcall_pbx_session`.
+
+### Коммиты круга 0
+
+- `4978e0d` Автообзвон лидов: запись робота в истории — только две формы с accountcode=outbound (задача 2 ТЗ 2026-12-12, круг 0)
+- `0d0e7b7` Автообзвон лидов: АТС не ответила на создание — строка ждёт поиска по имени, 5xx как обрыв (задача 2 ТЗ 2026-12-12, круг 0)
+- `8170dd0` Автообзвон лидов: App.close закрывает клиент АТС автообзвона (задача 2 ТЗ 2026-12-12, круг 0)
+
+### Проверка (реальный вывод)
+
+Команда для точечных прогонов, из `raketa-admin-bot/`:
+`TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' .venv/bin/python -m pytest <файлы> -q 2>&1 | tail`
+
+Пункт 2, тест до правки (RED):
+
+```
+FAILED tests/test_leadcall_informer.py::test_autocall_and_incoming_on_trunk_ignored
+1 failed, 11 passed in 0.18s
+```
+
+После правки (`test_leadcall_informer.py test_leadcall_engine.py`): `23 passed in 1.56s`.
+
+Пункт 1, тесты до правки (RED):
+
+```
+FAILED tests/test_leadcall_informer.py::test_call_api_5xx_is_network_failure_not_pbx_error
+FAILED tests/test_leadcall_engine.py::test_create_timeout_keeps_dialing_and_finds_by_name[no_answer0]
+FAILED tests/test_leadcall_engine.py::test_create_timeout_keeps_dialing_and_finds_by_name[no_answer1]
+3 failed, 23 passed in 1.51s
+```
+
+После правки (`test_leadcall_informer.py test_leadcall_engine.py test_autocall_pbx.py`): `80 passed in 1.73s`.
+Карта `pbx.py.map.md`: `строк карты: 36 не найдено: 0 строк в файле: 636`.
+
+Пункт 3, тест до правки (RED):
+
+```
+FAILED tests/test_main_resilience.py::test_close_closes_leadcall_pbx_session
+1 failed, 41 passed in 1.53s
+```
+
+После правки: `42 passed in 1.18s`. Карта `main.py.map.md` сверена с файлом: `расхождений: 0` (56 строк, в файле 1620).
+
+Полный прогон админ-бота перед последним коммитом кода круга (`… .venv/bin/python -m pytest -q`):
+
+```
+1440 passed, 9 skipped in 17.45s
+```
+
+Сверка: 1444 после первого круга + 5 новых (1 + 1 + 2 варианта + 1) = 1449 = 1440 прошедших + 9 пропущенных.
+Признаков Python 3.11 в изменённом коде `grep` не нашёл (exit=1).
+
+### Принял сам в круге 0
+
+1. «Ответа нет» — это `asyncio.TimeoutError`, встроенный `TimeoutError` (в 3.10 это разные классы) и любая
+   `aiohttp.ClientError`, включая разрыв соединения и 5xx. Всё остальное, включая ответ 200 не в формате JSON
+   и отсутствующий файл записи, считается «звонка нет» → `failed`.
+2. 5xx в `call_api` превращается в `aiohttp.ClientResponseError` для всех вызовов, не только для создания.
+   Для `get` и `history` в движке это ничего не меняет: их сбои и раньше уходили в журнал, а решали
+   15-минутный и 10-минутный пределы. Ответы 4xx разбираются как раньше.
+3. В тесте движка вариант 5xx не повторяется: что 5xx превращается в `ClientResponseError`, проверяет тест
+   транспорта, а движок ловит всю `aiohttp.ClientError`.
+
+### Сомнения после круга 0
+
+Сомнения 1–3 из первого круга закрыты. Сомнения 4 и 5 координатор взял себе (задачи 7 и 6). Остальное
+из «Заметил» в силе.
