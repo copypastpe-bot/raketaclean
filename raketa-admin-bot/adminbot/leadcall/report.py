@@ -35,24 +35,26 @@ MAIL_LEADCALL_DAY_REPORT = "leadcall_day_report"
 class DayStats:
     """Числа итога дня — по полю на строку текста."""
 
-    dialed: int          # Набрали: робот начал звонок (и АТС его не создала — тоже)
+    dialed: int          # Набрали: робот начал звонок, и АТС его создала (без `failed`)
     answered: int        # Ответила линия: pressed_1 + pressed_2 + answered
     pressed_1: int       # Нажали 1
     bonuses: int         # бонусы начислены: public.leadcall_applied, action='bonus'
     pressed_2: int       # Нажали 2
     no_answer: int       # Линия не ответила
     unknown: int         # Итог неизвестен
+    not_created: int     # АТС не создала звонок: строки `failed` (Р-24 (3))
     not_reached: int     # Не успели до 18:00
     deals_queued: int    # Сделок ждут утра: deal_status='queued'
 
 
 _STATS_SQL = """
-SELECT count(*) FILTER (WHERE c.started_at IS NOT NULL) AS dialed,
+SELECT count(*) FILTER (WHERE c.started_at IS NOT NULL AND c.status <> 'failed') AS dialed,
        count(*) FILTER (WHERE c.outcome IN ('pressed_1', 'pressed_2', 'answered')) AS answered,
        count(*) FILTER (WHERE c.outcome = 'pressed_1') AS pressed_1,
        count(*) FILTER (WHERE c.outcome = 'pressed_2') AS pressed_2,
        count(*) FILTER (WHERE c.outcome = 'no_answer') AS no_answer,
        count(*) FILTER (WHERE c.outcome = 'unknown') AS unknown,
+       count(*) FILTER (WHERE c.status = 'failed') AS not_created,
        count(*) FILTER (WHERE c.status = 'not_reached') AS not_reached,
        count(*) FILTER (WHERE c.deal_status = 'queued') AS deals_queued,
        coalesce(array_agg(c.id), '{}'::bigint[]) AS call_ids
@@ -92,7 +94,8 @@ async def day_stats(own_pool: Any, bot_pool: Any, day: date) -> DayStats:
     return DayStats(dialed=row["dialed"], answered=row["answered"],
                     pressed_1=row["pressed_1"], bonuses=bonuses, pressed_2=row["pressed_2"],
                     no_answer=row["no_answer"], unknown=row["unknown"],
-                    not_reached=row["not_reached"], deals_queued=row["deals_queued"])
+                    not_created=row["not_created"], not_reached=row["not_reached"],
+                    deals_queued=row["deals_queued"])
 
 
 def day_text(day: date, labels: list[str], s: DayStats) -> str:
@@ -105,6 +108,7 @@ def day_text(day: date, labels: list[str], s: DayStats) -> str:
         f"Нажали 2: {s.pressed_2}",
         f"Линия не ответила: {s.no_answer}",
         f"Итог неизвестен: {s.unknown}",
+        f"АТС не создала звонок: {s.not_created}",
         f"Не успели до 18:00: {s.not_reached}",
         f"Сделок ждут утра: {s.deals_queued}",
     ))
