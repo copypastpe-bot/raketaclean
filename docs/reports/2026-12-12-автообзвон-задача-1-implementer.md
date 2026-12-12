@@ -149,3 +149,20 @@ Python 3.10 локально нет; поиск признаков 3.11 (`Except
 - Заказ `phones`, в котором есть номер, которому уже звонили, целиком уходит в `failed`, а не пропускает этот
   номер. Так решил координатор.
 - В заказе на 0 номеров текст репетиции кончается на «Первые 5: .», это дословный формат ТЗ.
+
+## Круг правок 1
+
+Замечание: полный телефон попадал в журнал и в `last_error` через текст ошибки asyncpg (`DETAIL: Key (phone10)=(...)`).
+
+Изменено:
+- `adminbot/phone.py`: `mask_in_text(text)` — последовательности из 10+ цифр (с `+` или без) заменяются на `mask()`; короткие числа не трогаются.
+- `adminbot/leadcall/days.py`: в разборе заказа дня и в общем цикле `log.exception` заменён на `log.error` с трассировкой через `mask_in_text`; `last_error` — `mask_in_text(...)`.
+- Тесты: `tests/test_phone.py::test_mask_in_text`; в `tests/test_leadcall_store.py` (заказ с уже обзвоненным номером) проверка, что полного номера нет ни в `last_error`, ни в `caplog`, а маска есть.
+
+Команда: `cd raketa-admin-bot && TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' .venv/bin/python -m pytest tests/test_leadcall_store.py tests/test_phone.py -q 2>&1 | tail -5`
+
+Вывод:
+```
+.............                                                            [100%]
+13 passed in 1.06s
+```
