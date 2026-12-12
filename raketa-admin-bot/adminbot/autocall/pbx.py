@@ -269,7 +269,8 @@ class OnlinePbx:
         """Любой метод API АТС (автообзвон лидов, ТЗ 2026-12-12): GET, POST, DELETE.
 
         Ключ, один повтор при протухшем ключе и разбор ошибки — как в `_request`;
-        вдобавок в PbxError кладётся `errorCode` ответа. Форма уходит как есть:
+        вдобавок в PbxError кладётся `errorCode` ответа, а ответ 5xx — это
+        `aiohttp.ClientResponseError` (АТС не ответила, как обрыв). Форма уходит как есть:
         FormData с файлом — multipart, словарь — обычная форма. FormData aiohttp
         3.12 с файлом-байтами отправляется повторно целиком — на этом держится
         повтор после протухшего ключа (`tests/test_leadcall_informer.py`).
@@ -286,6 +287,10 @@ class OnlinePbx:
                 method, url, data=data, params=params, headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self.timeout_sec),
             ) as resp:
+                if resp.status >= 500:
+                    # АТС ответа не дала (сбой шлюза): ошибка сети, а не PbxError —
+                    # запрос мог дойти, решает вызывающий.
+                    resp.raise_for_status()
                 payload = await resp.json(content_type=None)
 
             if not isinstance(payload, dict):

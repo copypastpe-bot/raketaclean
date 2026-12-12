@@ -6,11 +6,13 @@
 (`7999000000N`).
 """
 
+import asyncio
 import os
 import random
 from datetime import datetime
 from pathlib import Path
 
+import aiohttp
 import pytest
 
 from adminbot import db
@@ -331,6 +333,34 @@ async def test_create_failure_marks_failed(pool):
     clock.at = msk(11, 4, 30)
     await engine.tick()
     assert [c["phone11"] for c in fake.created] == ["7" + P2]
+
+
+@pytest.mark.parametrize("no_answer", [asyncio.TimeoutError(),
+                                       aiohttp.ServerDisconnectedError()])
+async def test_create_timeout_keeps_dialing_and_finds_by_name(pool, no_answer):
+    """АТС не ответила на создание: строка ждёт, следующий проход ищет звонок по имени."""
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.create_error = no_answer
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    row = await _row(pool, first)
+    assert (row["status"], row["informer_id"], row["last_error"]) == ("dialing", None, None)
+
+    fake.create_error = None
+    fake.found[f"Автообзвон {first}"] = "inf-late"
+    clock.at = msk(11, 0, 30)
+    await engine.tick()
+    assert (await _row(pool, first))["informer_id"] == "inf-late"
+
+    fake.finish("inf-late", success=False)
+    clock.at = msk(11, 1)
+    await engine.tick()
+    row = await _row(pool, first)
+    assert (row["status"], row["outcome"]) == ("done", "no_answer")
+    assert fake.created == [] and fake.deleted == ["inf-late"]
 
 
 # --- конец дня ---

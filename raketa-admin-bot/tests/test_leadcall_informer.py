@@ -222,7 +222,10 @@ class FakeServer:
         self.requests.append((request.method, request.path, dict(request.query), body,
                               request.headers.get("x-pbx-authentication")))
         queue = self.responses.get((request.method, request.path)) or [{"status": "1"}]
-        return web.json_response(queue.pop(0) if len(queue) > 1 else queue[0])
+        answer = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(answer, int):                 # код HTTP без тела АТС — сбой шлюза
+            return web.Response(status=answer, text="<html>Bad Gateway</html>")
+        return web.json_response(answer)
 
 
 @pytest.fixture
@@ -272,6 +275,18 @@ async def test_call_api_get_params_and_error_code(server):
     assert fake.requests[0][:3] == ("GET", "/auto-informers", {"page": "1"})
     await client.call_api("DELETE", "auto-informers/" + "e" * 32)
     assert fake.requests[-1][:2] == ("DELETE", "/auto-informers/" + "e" * 32)
+
+
+async def test_call_api_5xx_is_network_failure_not_pbx_error(server):
+    """5xx — АТС не ответила по существу: ошибка сети aiohttp, а не PbxError."""
+    client, fake = server
+    fake.stub(("POST", "/auto-informers"), 502)
+
+    with pytest.raises(aiohttp.ClientResponseError) as caught:
+        await client.call_api("POST", "auto-informers", form={"name": "Автообзвон 7"})
+
+    assert caught.value.status == 502
+    assert not isinstance(caught.value, PbxError)
 
 
 async def test_history_window_like_call_outcome():

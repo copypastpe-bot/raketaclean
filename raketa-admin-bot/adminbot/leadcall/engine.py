@@ -13,10 +13,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 from datetime import datetime, time, timedelta, timezone
 from typing import Any, Callable, Optional
+
+import aiohttp
 
 from adminbot.amo.fields import MOSCOW_TZ
 from adminbot.leadcall.days import process_new_days
@@ -34,6 +37,11 @@ HISTORY_TIMEOUT = timedelta(minutes=10)   # от finished_at: нет запис�
 HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at минус минута
 
 ERROR_NOT_CREATED = "звонок не создан"
+
+# АТС не ответила на создание (таймаут, обрыв, 5xx — `call_api` бросает
+# ClientResponseError): автоинформатор мог появиться. Ответила ошибкой
+# (PbxError) или сбой у нас (нет файла записи) — звонка нет, строка `failed`.
+NO_ANSWER_ERRORS = (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError)
 
 
 def informer_name(call_id: int) -> str:
@@ -184,6 +192,13 @@ class LeadcallEngine:
             informer_id = await self.informer.create(
                 name=informer_name(call.id), phone11="7" + call.phone10,
                 audio_path=settings.leadcall_audio_path, gateway=gateway)
+        except NO_ANSWER_ERRORS:
+            # Ответа АТС нет — звонок мог уйти. Строка остаётся `dialing` без id:
+            # следующий проход ищет автоинформатор по имени (правило 3).
+            log.warning("Автообзвон: звонок №%s на %s — АТС не ответила на создание, "
+                        "ищем по имени следующим проходом", call.id, mask(call.phone10),
+                        exc_info=True)
+            return
         except Exception as exc:                       # noqa: BLE001 — на номер больше не звоним
             log.exception("Автообзвон: звонок №%s на %s не создан", call.id, mask(call.phone10))
             await self.store.fail_call(call.id, f"{type(exc).__name__}: {exc}")
