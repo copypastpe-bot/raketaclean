@@ -230,12 +230,12 @@ class LeadcallEngine:
             informer_id = await self.informer.create(
                 name=informer_name(call.id), phone11="7" + call.phone10,
                 audio_path=settings.leadcall_audio_path, gateway=gateway)
-        except NO_ANSWER_ERRORS:
+        except NO_ANSWER_ERRORS as exc:
             # Ответа АТС нет — звонок мог уйти. Строка остаётся `dialing` без id:
             # следующий проход ищет автоинформатор по имени (правило 3).
             log.warning("Автообзвон: звонок №%s на %s — АТС не ответила на создание, "
-                        "ищем по имени следующим проходом", call.id, mask(call.phone10),
-                        exc_info=True)
+                        "ищем по имени следующим проходом\n%s", call.id, mask(call.phone10),
+                        _trace(exc))
             return
         except Exception as exc:                       # noqa: BLE001 — на номер больше не звоним
             log.error("Автообзвон: звонок №%s на %s не создан\n%s", call.id,

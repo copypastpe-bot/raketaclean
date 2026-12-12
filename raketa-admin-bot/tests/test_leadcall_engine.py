@@ -482,6 +482,21 @@ async def test_create_failure_error_masked_in_log_and_db(pool, caplog):
     assert "9990000001" not in caplog.text
 
 
+async def test_no_answer_trace_masked_in_log(pool, caplog):
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.create_error = asyncio.TimeoutError("таймаут номер 79990000001")
+    engine = _engine(pool, fake, clock)
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+
+    await engine.tick()
+
+    assert "АТС не ответила" in caplog.text and "…0001" in caplog.text
+    assert "9990000001" not in caplog.text
+    assert (await _row(pool, first))["status"] == "dialing"
+
+
 # --- конец дня ---
 
 async def test_planned_become_not_reached_at_18(pool):
