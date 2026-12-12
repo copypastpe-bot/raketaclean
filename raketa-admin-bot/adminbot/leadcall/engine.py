@@ -6,7 +6,9 @@
 за раз: автоинформатор на один номер, не чаще одного в `leadcall_gap_sec`,
 с 10:00 до 17:58 МСК (Р-22 (2)) и только когда автозвонок никому не звонит.
 АТС три раза подряд не создала звонок по заказу — заказ останавливается,
-владельцу сообщение (Р-22 (1)).
+владельцу сообщение (Р-22 (1)). Звонок создан, а FINISH нет 15 минут — перед
+«неизвестно» робот один раз смотрит историю АТС (Р-24 (1)); три «неизвестно»
+подряд в заказе — стоп заказа, как при сбоях создания (Р-24 (2)).
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -36,15 +38,18 @@ log = logging.getLogger("adminbot.leadcall")
 CALL_FROM = time(10, 0)               # МСК: звонки робота — с 10:00
 CALL_LAST_START = time(17, 58)        # МСК: новый звонок — раньше 17:58 (Р-22 (2))
 CALL_UNTIL = time(18, 0)              # МСК: до 18:00; дальше planned → not_reached
-DIALING_TIMEOUT = timedelta(minutes=15)   # от started_at: нет FINISH — итог unknown
+DIALING_TIMEOUT = timedelta(minutes=15)   # от started_at: нет FINISH — история, иначе unknown
 HISTORY_TIMEOUT = timedelta(minutes=10)   # от finished_at: нет записи — итог unknown
 HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at минус минута
 
 ERROR_NOT_CREATED = "звонок не создан"
 STOP_AFTER_FAILURES = 3               # столько сбоев создания подряд — стоп заказа
+STOP_AFTER_UNKNOWN = 3                # столько «итог неизвестен» подряд — стоп заказа
 
-# Вид сообщения владельцу (см. tg/outbox.py): заказ дня остановлен сбоями АТС.
+# Виды сообщений владельцу (см. tg/outbox.py): заказ дня остановлен сбоями
+# создания (Р-22) и звонками, которые АТС не довела до итога (Р-24).
 MAIL_LEADCALL_DAY_STOPPED = "leadcall_day_stopped"
+MAIL_LEADCALL_DAY_STOPPED_UNKNOWN = "leadcall_day_stopped_unknown"
 
 # АТС не ответила на создание (таймаут, обрыв, 5xx — `call_api` бросает
 # ClientResponseError): автоинформатор мог появиться. Ответила ошибкой
@@ -61,6 +66,12 @@ def day_stopped_text(label: str, error: str, left: int) -> str:
     """Сообщение владельцу о стопе заказа: метка, последняя ошибка, сколько номеров вернулось."""
     return (f"⛔ Автообзвон «{label}» остановлен: АТС три раза подряд не создала звонок. "
             f"Ошибка: {mask_in_text(error)}. "
+            f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
+
+
+def day_stopped_unknown_text(label: str, left: int) -> str:
+    """Сообщение владельцу о стопе заказа после трёх «итог неизвестен» подряд (Р-24 (2))."""
+    return (f"⛔ Автообзвон «{label}» остановлен: АТС три звонка подряд не довела до итога. "
             f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
 
 
@@ -154,26 +165,38 @@ class LeadcallEngine:
                                    answered=False, finished_at=now)
             return
         if overdue:
-            await self._finish(call, informer_id, OUTCOME_UNKNOWN)
+            # Р-24 (1): FINISH нет 15 минут — один взгляд в историю, нажатие не теряем.
+            outcome, digit = await self._history_outcome(call, now)
+            if outcome is None:
+                await self._finish(call, informer_id, OUTCOME_UNKNOWN)
+            else:
+                await self._finish(call, informer_id, outcome, digit=digit, answered=True)
 
     async def _advance_waiting(self, call: LeadcallCall, now: datetime) -> None:
+        outcome, digit = await self._history_outcome(call, now)
+        if outcome is not None:
+            await self._finish(call, call.informer_id, outcome, digit=digit)
+            return
+        if now - (call.finished_at or call.started_at) >= HISTORY_TIMEOUT:
+            await self._finish(call, call.informer_id, OUTCOME_UNKNOWN)
+
+    async def _history_outcome(self, call: LeadcallCall,
+                               now: datetime) -> tuple[Optional[str], Optional[str]]:
+        """Итог и цифра по истории АТС за [started_at − минута; сейчас].
+
+        Итог None — записи робота нет или история не прочитана.
+        """
         try:
             records = await self.informer.history(since=call.started_at - HISTORY_SLACK,
                                                   until=now)
         except Exception as exc:                       # noqa: BLE001 — решает таймаут
             log.error("Автообзвон: звонок №%s — история АТС не прочитана\n%s", call.id,
                       _trace(exc))
-            records = None
-        if records is not None:
-            found, digit = digit_from_history(records, phone10=call.phone10,
-                                              since=call.started_at,
-                                              trunk=self.settings.leadcall_trunk_number)
-            outcome = outcome_for(True, found, digit)
-            if outcome is not None:
-                await self._finish(call, call.informer_id, outcome, digit=digit)
-                return
-        if now - (call.finished_at or call.started_at) >= HISTORY_TIMEOUT:
-            await self._finish(call, call.informer_id, OUTCOME_UNKNOWN)
+            return None, None
+        found, digit = digit_from_history(records, phone10=call.phone10,
+                                          since=call.started_at,
+                                          trunk=self.settings.leadcall_trunk_number)
+        return outcome_for(True, found, digit), digit
 
     async def _finish(self, call: LeadcallCall, informer_id: Optional[str], outcome: str, *,
                       digit: Optional[str] = None, answered: Optional[bool] = None,
@@ -181,13 +204,28 @@ class LeadcallEngine:
         await self.store.finish_call(call.id, outcome=outcome, digit=digit,
                                      answered=answered, finished_at=finished_at)
         log.info("Автообзвон: звонок №%s на %s — итог %s", call.id, mask(call.phone10), outcome)
-        if not informer_id:
+        if informer_id:
+            try:
+                await self.informer.delete(informer_id)
+            except Exception as exc:                   # noqa: BLE001 — итог не трогаем
+                log.error("Автообзвон: звонок №%s — автоинформатор не удалён\n%s", call.id,
+                          _trace(exc))
+        if outcome == OUTCOME_UNKNOWN:
+            await self._stop_after_unknown(call)
+
+    async def _stop_after_unknown(self, call: LeadcallCall) -> None:
+        """Р-24 (2): третий «итог неизвестен» подряд в заказе — стоп заказа, как Р-22.
+
+        Счёт — из базы; сбои создания считаются отдельно (`_fail_create`).
+        """
+        if not await self.store.unknown_in_a_row(call.day_id, STOP_AFTER_UNKNOWN):
             return
-        try:
-            await self.informer.delete(informer_id)
-        except Exception as exc:                       # noqa: BLE001 — итог не трогаем
-            log.error("Автообзвон: звонок №%s — автоинформатор не удалён\n%s", call.id,
-                      _trace(exc))
+        left = await self.store.stop_day(call.day_id)
+        label = await self.store.day_label(call.day_id)
+        log.error("Автообзвон: заказ дня №%s остановлен — АТС %s звонка подряд не довела "
+                  "до итога, номеров вернулось %s", call.day_id, STOP_AFTER_UNKNOWN, left)
+        await self.mail.send(day_stopped_unknown_text(label, left),
+                             kind=MAIL_LEADCALL_DAY_STOPPED_UNKNOWN, ref=call.day_id)
 
     async def _fail_create(self, call: LeadcallCall, error: str) -> None:
         """Звонок не создан: строка `failed`; третий такой подряд в заказе — стоп заказа.

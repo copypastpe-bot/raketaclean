@@ -306,6 +306,19 @@ class PgLeadcallStore:
                 "ORDER BY started_at DESC, id DESC LIMIT $2", day_id, count)
         return len(rows) == count and all(row["status"] == "failed" for row in rows)
 
+    async def unknown_in_a_row(self, day_id: int, count: int) -> bool:
+        """Последние `count` завершённых звонков заказа — все с итогом `unknown` (Р-24 (2)).
+
+        Завершённые — `done` и `failed`: сбой создания между ними обнуляет счёт,
+        как и любой другой итог. Сбои создания считает `failed_in_a_row` — отдельно.
+        """
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT outcome FROM adminbot.leadcall_calls "
+                "WHERE day_id = $1 AND status IN ('done', 'failed') AND started_at IS NOT NULL "
+                "ORDER BY started_at DESC, id DESC LIMIT $2", day_id, count)
+        return len(rows) == count and all(row["outcome"] == "unknown" for row in rows)
+
     async def stop_day(self, day_id: int) -> int:
         """Стоп заказа: его `planned` → `not_reached`. Возвращает, сколько номеров вернулось."""
         async with self.pool.acquire() as conn:

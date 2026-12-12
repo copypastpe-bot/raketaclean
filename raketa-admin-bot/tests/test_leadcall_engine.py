@@ -110,6 +110,8 @@ class FakeInformer:
         self.records = []
         self.create_error = None
         self.delete_error = None
+        self.find_error = None
+        self.history_error = None
 
     async def gateway_for(self, number):
         assert number == TRUNK
@@ -132,10 +134,14 @@ class FakeInformer:
 
     async def find_by_name(self, name):
         self.searched.append(name)
+        if self.find_error is not None:
+            raise self.find_error
         return self.found.get(name)
 
     async def history(self, *, since, until):
         self.history_calls.append((since, until))
+        if self.history_error is not None:
+            raise self.history_error
         return list(self.records)
 
     def finish(self, informer_id, *, success):
@@ -163,6 +169,13 @@ def _pressed_record(phone10, digit, at):
             "start_stamp": str(ts),
             "events": [{"type": "dtmf", "digit": digit, "timestamp": str(ts + 15)},
                        {"type": "transfer", "number": "5010"}]}
+
+
+def _silent_record(phone10, at):
+    """Робот дозвонился, ничего не нажали: телефон лида в `caller_id_number`."""
+    return {"accountcode": "outbound", "caller_id_number": "+7" + phone10,
+            "destination_number": "", "gateway": TRUNK,
+            "start_stamp": str(int(at.timestamp())), "events": []}
 
 
 # --- окно, пауза, автозвонок ---
@@ -380,6 +393,70 @@ async def test_create_timeout_keeps_dialing_and_finds_by_name(pool, no_answer):
     assert fake.created == [] and fake.deleted == ["inf-late"]
 
 
+# --- зависший звонок: 15 минут без FINISH (Р-24 (1)) ---
+
+@pytest.mark.parametrize("history_error", [None, PbxError("mongo_history: сбой")])
+async def test_dialing_unknown_after_15_minutes(pool, history_error):
+    """Звонок создан, FINISH нет 15 минут: один взгляд в историю; записи нет — «неизвестно»."""
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.history_error = history_error
+    engine = _engine(pool, fake, clock)
+    await engine.tick()                        # звонок создан, АТС его не доводит
+
+    clock.at = msk(11, 14, 59)
+    await engine.tick()
+    assert (await _row(pool, first))["status"] == "dialing"
+    assert fake.history_calls == []
+
+    clock.at = msk(11, 15)
+    await engine.tick()
+    row = await _row(pool, first)
+    assert (row["status"], row["outcome"], row["deal_status"]) == ("done", "unknown", None)
+    assert fake.history_calls == [(msk(10, 59), msk(11, 15))]
+    assert fake.deleted == ["inf-1"]
+
+
+async def test_dialing_timeout_history_has_press(pool):
+    """FINISH так и не пришёл, а в истории запись робота с «1» — нажатие не теряется."""
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+    await engine.tick()
+
+    fake.records = [_pressed_record(P1, "1", msk(11, 0, 40))]
+    clock.at = msk(11, 15)
+    await engine.tick()
+
+    row = await _row(pool, first)
+    assert (row["status"], row["outcome"], row["digit"], row["deal_status"]) == (
+        "done", "pressed_1", "1", "queued")
+    assert row["answered"] is True
+    assert fake.history_calls == [(msk(10, 59), msk(11, 15))]
+    assert fake.deleted == ["inf-1"]
+
+
+async def test_find_by_name_error_after_15_minutes_fails(pool):
+    """Поиск по имени падает: до 15 минут — ждём, после — «звонок не создан» (ветка прежняя)."""
+    day = await _day(pool, created_at=msk(8))
+    stuck = await _call(pool, day, P1, status="dialing", started_at=msk(11))
+    fake, clock = FakeInformer(), Clock(msk(11, 14, 59))
+    fake.find_error = PbxError("auto-informers: сбой")
+    engine = _engine(pool, fake, clock)
+
+    with pytest.raises(PbxError):
+        await engine.tick()
+    assert (await _row(pool, stuck))["status"] == "dialing"
+
+    clock.at = msk(11, 15)
+    await engine.tick()
+    row = await _row(pool, stuck)
+    assert (row["status"], row["last_error"]) == ("failed", "звонок не создан")
+    assert fake.history_calls == [] and fake.created == []
+
+
 # --- сбои создания: стоп дня (Р-22 (1)) и маска ---
 
 LABEL = "Автообзвон — 1 — лиды"
@@ -495,6 +572,75 @@ async def test_no_answer_trace_masked_in_log(pool, caplog):
     assert "АТС не ответила" in caplog.text and "…0001" in caplog.text
     assert "9990000001" not in caplog.text
     assert (await _row(pool, first))["status"] == "dialing"
+
+
+# --- три «неизвестно» подряд: стоп дня (Р-24 (2)) ---
+
+async def test_three_unknown_stop_day(pool):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()                        # звонок 1 — FINISH не придёт
+    clock.at = msk(11, 15)
+    await engine.tick()                        # неизвестно 1: 15 минут без FINISH
+    clock.at = msk(11, 15, 30)
+    await engine.tick()                        # звонок 2
+    fake.finish("inf-2", success=True)
+    clock.at = msk(11, 16)
+    await engine.tick()                        # линия ответила — ждём историю
+    clock.at = msk(11, 26)
+    await engine.tick()                        # неизвестно 2: 10 минут без записи
+    assert engine.mail.sent == []
+    clock.at = msk(11, 26, 30)
+    await engine.tick()                        # звонок 3
+    clock.at = msk(11, 41, 30)
+    await engine.tick()                        # неизвестно 3 подряд — стоп дня
+
+    assert [(await _row(pool, i))["status"] for i in ids] == [
+        "done", "done", "done", "not_reached", "not_reached"]
+    assert engine.mail.sent == [(
+        f"⛔ Автообзвон «{LABEL}» остановлен: АТС три звонка подряд не довела до итога. "
+        "Оставшиеся номера (2) вернутся в следующие заказы.",
+        "leadcall_day_stopped_unknown", day)]
+
+    clock.at = msk(11, 46)
+    await engine.tick()
+    assert len(fake.created) == 3 and len(engine.mail.sent) == 1
+
+
+async def test_answered_between_unknown_resets(pool):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()                        # звонок 1
+    clock.at = msk(11, 15)
+    await engine.tick()                        # неизвестно
+    clock.at = msk(11, 15, 30)
+    await engine.tick()                        # звонок 2
+    fake.finish("inf-2", success=True)
+    clock.at = msk(11, 16)
+    await engine.tick()                        # линия ответила — ждём историю
+    fake.records = [_silent_record(P2, msk(11, 15, 40))]
+    clock.at = msk(11, 16, 30)
+    await engine.tick()                        # робот в истории без нажатия — «ответила»
+    fake.records = []
+    clock.at = msk(11, 20)
+    await engine.tick()                        # звонок 3
+    clock.at = msk(11, 35)
+    await engine.tick()                        # неизвестно
+    clock.at = msk(11, 35, 30)
+    await engine.tick()                        # звонок 4
+    clock.at = msk(11, 50, 30)
+    await engine.tick()                        # неизвестно
+
+    assert [(await _row(pool, i))["outcome"] for i in ids] == [
+        "unknown", "answered", "unknown", "unknown", None]
+    assert (await _row(pool, ids[4]))["status"] == "planned"
+    assert engine.mail.sent == []
 
 
 # --- конец дня ---
