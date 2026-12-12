@@ -26,6 +26,7 @@ from adminbot.autocall.pbx import (
     OnlinePbx,
     PbxError,
     contact_from_history,
+    is_leadcall_record,
     outcome_from_history,
     parse_search_id,
 )
@@ -815,3 +816,25 @@ def test_contact_ignores_leadcall_record(form):
     assert _contact([robot], phone=LEAD_PHONE, dials=(LEADCALL_MANAGER,)) is None
     assert (_contact([robot, incoming], phone=LEAD_PHONE, dials=(LEADCALL_MANAGER,))
             == _at(LAST_TS + 300))
+
+
+def test_outcome_uuid_match_not_filtered():
+    """Запись с нужным uuid берётся по uuid, даже если по форме похожа на робота."""
+    looks_like_robot = _own_attempt(
+        LAST_TS + 5, uuid="own-by-uuid", accountcode="outbound",
+        caller_id_number="+" + LEAD_PHONE, destination_number="",
+        contacted=True, user_talk_time=40, hangup_cause="NORMAL_CLEARING")
+
+    assert outcome_from_history([looks_like_robot], uuid="own-by-uuid") is Outcome.CONNECTED
+
+
+def test_leadcall_signs_need_outbound_caller_0000():
+    """caller_id_number "0000" при accountcode "inbound" — не запись робота."""
+    record = _leadcall_pressed("1", LAST_TS + 1, accountcode="inbound")
+    assert is_leadcall_record(record) is False
+
+
+def test_leadcall_signs_need_outbound_transfer():
+    """Перевод на 5010 при accountcode "inbound" — не запись робота."""
+    record = _leadcall_pressed("1", LAST_TS + 1, accountcode="inbound", caller_id_number="")
+    assert is_leadcall_record(record) is False

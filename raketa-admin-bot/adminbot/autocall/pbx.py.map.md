@@ -1,10 +1,10 @@
 # Карта функций: adminbot/autocall/pbx.py
 
 Заведена 2026-10-23 (задача 3 ТЗ `docs/plans/2026-10-23-autocall-manager-button.md`:
-проверка истории АТС перед повтором довела файл до 584 строк). Обновлена 2026-12-02 (Р-10: докстрина `call_outcome`, +1 строка). Обновлена 2026-12-12 (задача 2 ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`: `OnlinePbx.call_api`, `PbxError.error_code`; номера пересчитаны; круг 0 — 5xx в `call_api`, номера пересчитаны). Обновлена 2026-12-12 (задача 5 того же ТЗ: `is_leadcall_record` — отсев записей робота автообзвона в `outcome_from_history` и `contact_from_history`, `called_at` в `outcome_from_history`; номера пересчитаны). Номера — по факту
+проверка истории АТС перед повтором довела файл до 584 строк). Обновлена 2026-12-02 (Р-10: докстрина `call_outcome`, +1 строка). Обновлена 2026-12-12 (задача 2 ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`: `OnlinePbx.call_api`, `PbxError.error_code`; номера пересчитаны; круг 0 — 5xx в `call_api`, номера пересчитаны). Обновлена 2026-12-12 (задача 5 того же ТЗ: `is_leadcall_record` — отсев записей робота автообзвона в `outcome_from_history` и `contact_from_history`, `called_at` в `outcome_from_history`; номера пересчитаны). Обновлена 2026-12-12 (круг правок 3: фильтр робота только по телефону, признаки робота — при `outbound`; номера пересчитаны). Номера — по факту
 `grep -nE '^(async )?def |^class |^    (async )?def '`.
 
-Строк в файле: 686.
+Строк в файле: 690.
 
 Телефония автозвонка: протокол `Pbx` (что движку нужно от АТС), фейк `MemoryPbx` для
 тестов и репетиции, боевой клиент `OnlinePbx` (api2.onlinepbx.ru: `auth.json`,
@@ -40,15 +40,15 @@
 | 403 | `OnlinePbx.contact_since` | история в окне [прошлая попытка; сейчас] → `contact_from_history`; ошибки не глотает |
 | 431 | `parse_search_id` | разобрать синтетический id → (телефон, время) |
 | 450 | `LEADCALL_CALLER_ID`, `LEADCALL_TRANSFER_NUMBERS` | признаки записи робота автообзвона: caller "0000", кнопки 5010/5011 (свои копии — `leadcall.informer` импортирует из `pbx`) |
-| 454 | `is_leadcall_record` | запись робота автообзвона лидов: caller "0000", или перевод на 5010/5011, или `outbound` с телефоном в caller и пустым destination (задача 5 ТЗ 2026-12-12) |
-| 480 | `outcome_from_history` | исход попытки по записям истории (по uuid или хвосту телефона), записи робота автообзвона — мимо; с `called_at` из нескольких — ближайшая по `start_stamp` |
-| 552 | `OWN_ATTEMPT_WINDOW_SEC` | 60 с: запись робота не дальше этого от времени попытки — своя |
-| 555 | `contact_from_history` | самый ранний звонок с клиентом (caller или destination по 10 цифрам), кроме своей записи робота (destination — клиент, caller — телефон менеджера, ±60 с) и записей робота автообзвона; раньше `since` и без `start_stamp` — пропуск |
-| 611 | `_as_stamp` | `start_stamp` строкой или числом → unix-время; не разобрать — None |
-| 622 | `_client_was_dialled` | есть ли в событиях перевод на телефон клиента |
-| 643 | `_is_true` | `contacted` булевым или строкой |
-| 650 | `_matches_phone` | хвост `destination_number` совпадает с телефоном клиента |
-| 657 | `_last10_digits` | последние 10 цифр строки |
-| 662 | `_extract_call_id` | id попытки из ответа `call/now.json` |
-| 675 | `_as_int` | число или 0 |
-| 682 | `_is_auth_expired` | протухший ключ: `isNotAuth` или `WRONG_AUTH_DATA` |
+| 454 | `is_leadcall_record` | запись робота автообзвона лидов: только при `accountcode=outbound` и затем любой из признаков: caller "0000", перевод на 5010/5011, телефон в caller и пустой destination (задача 5; круг 3 ТЗ 2026-12-12) |
+| 482 | `outcome_from_history` | исход попытки по записям истории (по uuid — без фильтра робота, или по хвосту телефона — записи робота мимо); с `called_at` из нескольких — ближайшая по `start_stamp` |
+| 556 | `OWN_ATTEMPT_WINDOW_SEC` | 60 с: запись робота не дальше этого от времени попытки — своя |
+| 559 | `contact_from_history` | самый ранний звонок с клиентом (caller или destination по 10 цифрам), кроме своей записи робота (destination — клиент, caller — телефон менеджера, ±60 с) и записей робота автообзвона; раньше `since` и без `start_stamp` — пропуск |
+| 615 | `_as_stamp` | `start_stamp` строкой или числом → unix-время; не разобрать — None |
+| 626 | `_client_was_dialled` | есть ли в событиях перевод на телефон клиента |
+| 647 | `_is_true` | `contacted` булевым или строкой |
+| 654 | `_matches_phone` | хвост `destination_number` совпадает с телефоном клиента |
+| 661 | `_last10_digits` | последние 10 цифр строки |
+| 666 | `_extract_call_id` | id попытки из ответа `call/now.json` |
+| 679 | `_as_int` | число или 0 |
+| 686 | `_is_auth_expired` | протухший ключ: `isNotAuth` или `WRONG_AUTH_DATA` |

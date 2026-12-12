@@ -456,13 +456,16 @@ def is_leadcall_record(record: Mapping[str, Any]) -> bool:
 
     Автообзвон звонит лидам с той же АТС, и его запись по телефону лида может
     попасть в окно, где автозвонок ищет свою попытку или «клиент перезвонил».
-    Признаки — по пробе 12.12, любой из трёх:
+    Только при `accountcode` == "outbound" (у всех записей робота на пробе 12.12;
+    у своих записей автозвонка — "inbound"), и тогда любой из трёх признаков:
 
     - `caller_id_number` == "0000" (звонок с нажатием);
     - событие `transfer` на 5010 или 5011 (кнопки «1» и «2»);
-    - `accountcode` == "outbound", последние 10 цифр `caller_id_number` не пусты
-      и `destination_number` пуст (линия ответила без нажатия).
+    - последние 10 цифр `caller_id_number` не пусты и `destination_number` пуст
+      (линия ответила без нажатия).
     """
+    if str(record.get("accountcode") or "") != "outbound":
+        return False
     caller = str(record.get("caller_id_number") or "")
     if caller == LEADCALL_CALLER_ID:
         return True
@@ -472,8 +475,7 @@ def is_leadcall_record(record: Mapping[str, Any]) -> bool:
             if (isinstance(event, Mapping) and event.get("type") == "transfer"
                     and str(event.get("number") or "") in LEADCALL_TRANSFER_NUMBERS):
                 return True
-    return (str(record.get("accountcode") or "") == "outbound"
-            and bool(_last10_digits(caller))
+    return (bool(_last10_digits(caller))
             and not str(record.get("destination_number") or "").strip())
 
 
@@ -487,8 +489,9 @@ def outcome_from_history(
     Выбор записи попытки: по `uuid` (боевой call_id) ЛИБО по совпадению
     последних 10 цифр `destination_number` с `client_phone` — номер в истории
     встречается в разных форматах (79…/89…/+79…), поэтому сравниваем только
-    по хвосту. Записи робота автообзвона лидов (`is_leadcall_record`) не
-    берутся никогда. Подошло несколько записей и `called_at` дан — берётся
+    по хвосту. Запись по `uuid` берётся без фильтра (uuid — точный признак своего
+    звонка); при поиске по телефону записи робота автообзвона лидов
+    (`is_leadcall_record`) не берутся. Подошло несколько записей и `called_at` дан — берётся
     ближайшая к нему по `start_stamp` (запись без разбираемого `start_stamp` —
     последней, при равенстве — первая по списку); без `called_at` — первая,
     как раньше (задача 5 ТЗ 2026-12-12).
@@ -518,12 +521,13 @@ def outcome_from_history(
     """
     matched: list[Mapping[str, Any]] = []
     for record in records:
-        if not isinstance(record, Mapping) or is_leadcall_record(record):
+        if not isinstance(record, Mapping):
             continue
         if uuid is not None:
             if str(record.get("uuid") or "") == uuid:
                 matched.append(record)
-        elif client_phone is not None and _matches_phone(record, client_phone):
+        elif (client_phone is not None and _matches_phone(record, client_phone)
+              and not is_leadcall_record(record)):
             matched.append(record)
 
     if not matched:
