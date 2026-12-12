@@ -1,7 +1,7 @@
 from adminbot.phone import normalize_phone, last10, mask_in_text
 
 CASES = [
-    ("89601861067", "9601861067"),
+    ("89990000007", "9990000007"),
     ("+7 922 088‑82‑08", "9220888208"),          # юникод-дефисы
     ("Ирина\xa089159496642", "9159496642"),                  # nbsp перед номером
     ("Диван 3300₽\nСушка 40\n89960663965 Фания", "9960663965"),  # цены перед номером
@@ -17,7 +17,7 @@ def test_last10():
 
 
 def test_normalize_plus7():
-    assert normalize_phone("89601861067") == "+79601861067"
+    assert normalize_phone("89990000007") == "+79990000007"
     assert normalize_phone("нет номера") is None              # НЕ возвращаем мусор (отличие от bot.py)
 
 
@@ -29,10 +29,10 @@ def test_mask_in_text():
 
 
 def test_mask_in_text_separators():
-    for raw in ("+7 960 186-10-67", "8(960)186-10-67", "+7 (960) 186 10 67",
-                "79601861067", "9601861067"):
+    for raw in ("+7 999 000-00-07", "8(999)000-00-07", "+7 (999) 000 00 07",
+                "79990000007", "9990000007"):
         out = mask_in_text(f"клиент {raw} не ответил")
-        assert out == "клиент …1067 не ответил", (raw, out)
+        assert out == "клиент …0007 не ответил", (raw, out)
 
 
 def test_mask_in_text_leaves_non_phones():
