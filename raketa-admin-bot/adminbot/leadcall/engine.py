@@ -166,11 +166,13 @@ class LeadcallEngine:
             return
         if overdue:
             # Р-24 (1): FINISH нет 15 минут — один взгляд в историю, нажатие не теряем.
+            # Запись без цифры не доказывает, что трубку взяли: итог — только по нажатию.
             outcome, digit = await self._history_outcome(call, now)
-            if outcome is None:
-                await self._finish(call, informer_id, OUTCOME_UNKNOWN)
+            if outcome is None or digit is None:
+                await self._finish(call, informer_id, OUTCOME_UNKNOWN, finished_at=now)
             else:
-                await self._finish(call, informer_id, outcome, digit=digit, answered=True)
+                await self._finish(call, informer_id, outcome, digit=digit, answered=True,
+                                   finished_at=now)
 
     async def _advance_waiting(self, call: LeadcallCall, now: datetime) -> None:
         outcome, digit = await self._history_outcome(call, now)

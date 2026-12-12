@@ -438,6 +438,24 @@ async def test_dialing_timeout_history_has_press(pool):
     assert fake.deleted == ["inf-1"]
 
 
+async def test_dialing_timeout_history_without_press_unknown(pool):
+    """FINISH нет 15 минут, в истории запись робота без нажатия — не доказательство: «неизвестно»."""
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+    await engine.tick()
+
+    fake.records = [_silent_record(P1, msk(11, 0, 40))]
+    clock.at = msk(11, 15)
+    await engine.tick()
+
+    row = await _row(pool, first)
+    assert (row["status"], row["outcome"], row["deal_status"]) == ("done", "unknown", None)
+    assert row["finished_at"] == msk(11, 15)
+    assert fake.deleted == ["inf-1"]
+
+
 async def test_find_by_name_error_after_15_minutes_fails(pool):
     """Поиск по имени падает: до 15 минут — ждём, после — «звонок не создан» (ветка прежняя)."""
     day = await _day(pool, created_at=msk(8))
