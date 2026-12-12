@@ -7,10 +7,10 @@
 с 10:00 до 17:58 МСК (Р-22 (2)) и только когда автозвонок никому не звонит.
 АТС три раза подряд не создала звонок по заказу — заказ останавливается,
 владельцу сообщение (Р-22 (1)); так же — три сбоя подряд при получении шлюза
-(сломан ключ, нет номера обзвона), номер при этом не тратится. Звонок создан,
-а FINISH нет 15 минут — перед «неизвестно» робот один раз смотрит историю АТС
-(Р-24 (1)); три «неизвестно» подряд в заказе — стоп заказа, как при сбоях
-создания (Р-24 (2)).
+(сломан ключ, нет номера обзвона; попытки — через паузу между звонками), номер
+при этом не тратится. Звонок создан, а FINISH нет 15 минут — перед «неизвестно»
+робот один раз смотрит историю АТС (Р-24 (1)); три «неизвестно» подряд в заказе —
+стоп заказа, как при сбоях создания (Р-24 (2)).
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -108,9 +108,12 @@ class LeadcallEngine:
         self.bot_pool = bot_pool
         self.rng = rng if rng is not None else random.Random()
         self.now = now
-        # Сбои шлюза подряд по заказу дня: строк звонка они не пишут, поэтому
-        # счёт — в памяти (перезапуск обнуляет), успех шлюза обнуляет счёт заказа.
+        # Сбои шлюза подряд по заказу дня и момент последнего сбоя: строк звонка
+        # они не пишут, поэтому — в памяти (перезапуск обнуляет). Сбой — попытка
+        # звонка: следующая не раньше `leadcall_gap_sec` от него. Успех шлюза
+        # обнуляет счёт заказа и момент.
         self._gateway_failures: dict[int, int] = {}
+        self._gateway_failed_at: Optional[datetime] = None
 
     async def tick(self) -> None:
         await process_new_days(self.store, self.bot_pool, self.mail, self.settings, self.rng)
@@ -289,20 +292,25 @@ class LeadcallEngine:
         last = await self.store.last_started_at()
         if last is not None and (now - last).total_seconds() < settings.leadcall_gap_sec:
             return
+        failed_at = self._gateway_failed_at
+        if failed_at is not None and (now - failed_at).total_seconds() < settings.leadcall_gap_sec:
+            return
         if await self.store.autocall_busy():
             return
         call = await self.store.next_planned()
         if call is None:
             return
 
-        # Шлюз — до намерения: его сбой не сжигает номер, проход просто повторится;
-        # третий сбой подряд — стоп заказа (`_gateway_failed`).
+        # Шлюз — до намерения: его сбой не сжигает номер, попытка повторится через
+        # паузу между звонками; третий сбой подряд — стоп заказа (`_gateway_failed`).
         try:
             gateway = await self.informer.gateway_for(settings.leadcall_trunk_number)
         except Exception as exc:                       # noqa: BLE001 — ключ, шлюз, сеть
+            self._gateway_failed_at = now
             await self._gateway_failed(call, exc)
             return
         self._gateway_failures.pop(call.day_id, None)
+        self._gateway_failed_at = None
         if not await self.store.start_dialing(call.id, now):
             return
         try:

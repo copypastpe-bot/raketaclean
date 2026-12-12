@@ -616,11 +616,11 @@ async def test_three_gateway_failures_stop_day_no_burn(pool, caplog):
     caplog.set_level(logging.INFO, logger="adminbot.leadcall")
 
     await engine.tick()                        # сбой 1: номер не тронут
-    clock.at = msk(11, 0, 30)
-    await engine.tick()                        # сбой 2
+    clock.at = msk(11, 4, 30)
+    await engine.tick()                        # сбой 2: через паузу между звонками
     assert [(await _row(pool, i))["status"] for i in ids] == ["planned"] * 3
     assert engine.mail.sent == []
-    clock.at = msk(11, 1)
+    clock.at = msk(11, 9)
     await engine.tick()                        # сбой 3 подряд — стоп заказа
 
     rows = [await _row(pool, i) for i in ids]
@@ -636,9 +636,35 @@ async def test_three_gateway_failures_stop_day_no_burn(pool, caplog):
     assert "9040437523" not in caplog.text
 
     fake.gateway_error = None
-    clock.at = msk(11, 1, 30)
+    clock.at = msk(11, 13, 30)
     await engine.tick()
     assert fake.created == [] and len(engine.mail.sent) == 1
+
+
+async def test_gateway_failure_waits_gap(pool):
+    """Сбой шлюза — попытка звонка: следующая попытка не раньше паузы между звонками."""
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.gateway_error = PbxError("trunks/get.json: сбой")
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()                        # сбой 1 в 11:00:00
+    for at in (msk(11, 0, 30), msk(11, 2), msk(11, 4, 29)):
+        clock.at = at
+        await engine.tick()                    # пауза 270 с не вышла — шлюз не спрашиваем
+    assert fake.gateway_asked == 1
+    clock.at = msk(11, 4, 30)
+    await engine.tick()                        # сбой 2: пауза вышла
+    clock.at = msk(11, 8, 59)
+    await engine.tick()                        # рано
+    assert fake.gateway_asked == 2 and engine.mail.sent == []
+    clock.at = msk(11, 9)
+    await engine.tick()                        # сбой 3 подряд — стоп заказа
+
+    assert fake.gateway_asked == 3
+    assert [(await _row(pool, i))["status"] for i in ids] == ["not_reached"] * 3
+    assert [kind for _, kind, _ in engine.mail.sent] == ["leadcall_day_stopped_gateway"]
 
 
 async def test_gateway_success_resets(pool):
@@ -650,20 +676,21 @@ async def test_gateway_success_resets(pool):
 
     fake.gateway_error = error
     await engine.tick()                        # сбой 1
-    clock.at = msk(11, 0, 30)
+    clock.at = msk(11, 4, 30)
     await engine.tick()                        # сбой 2
     fake.gateway_error = None
-    clock.at = msk(11, 1)
+    clock.at = msk(11, 9)
     await engine.tick()                        # успех: звонок создан, счёт с нуля
     fake.finish("inf-1", success=False)
-    clock.at = msk(11, 1, 30)
+    clock.at = msk(11, 9, 30)
     await engine.tick()                        # итог звонка
     fake.gateway_error = error
-    clock.at = msk(11, 6)
+    clock.at = msk(11, 13, 30)
     await engine.tick()                        # сбой 1
-    clock.at = msk(11, 6, 30)
+    clock.at = msk(11, 18)
     await engine.tick()                        # сбой 2
 
+    assert fake.gateway_asked == 5
     assert [(await _row(pool, i))["status"] for i in ids] == ["done", "planned", "planned"]
     assert engine.mail.sent == []
     assert await _day_status(pool, day) == "planned"
