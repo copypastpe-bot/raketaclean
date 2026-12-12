@@ -458,6 +458,17 @@ class AmoClient:
                         payload=body)
         return await self._perform(intent, "PATCH", f"/api/v4/contacts/{contact_id}")
 
+    async def set_contact_number_field(self, contact_id: int, *, field_id: int,
+                                       value: int) -> Intent:
+        """Записать число в поле контакта; старое значение заменяется.
+
+        Автообзвон пишет так 1000 в «Бонусные баллы» (ТЗ 2026-12-12, задача 3).
+        """
+        body = {"custom_fields_values": [{"field_id": field_id, "values": [{"value": value}]}]}
+        intent = Intent(action="set_contact_number_field", entity="contact",
+                        entity_id=contact_id, payload=body)
+        return await self._perform(intent, "PATCH", f"/api/v4/contacts/{contact_id}")
+
     async def complete_task(self, task_id: int, result_text: str = ROBOT_TASK_RESULT) -> Intent:
         """Закрыть автозадачу. В тексте результата видно, что это сделал робот."""
         body = {"is_completed": True, "result": {"text": result_text}}

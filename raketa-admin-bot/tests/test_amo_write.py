@@ -178,6 +178,22 @@ async def test_create_contact_sends_phone_in_standard_field(amo_write):
     assert intent.entity_id == 999
 
 
+# --- числовое поле контакта (автообзвон, ТЗ 2026-12-12, задача 3) ---
+
+async def test_set_contact_number_field_payload(amo_write):
+    client, fake = amo_write
+    fake.stub("/api/v4/contacts/700", {"id": 700})
+
+    intent = await client.set_contact_number_field(700, field_id=ids.FIELD_CONTACT_BONUS,
+                                                   value=1000)
+
+    record = fake.requests[0]
+    assert record.method == "PATCH" and record.path == "/api/v4/contacts/700"
+    assert record.body == {"custom_fields_values": [
+        {"field_id": 1407397, "values": [{"value": 1000}]}]}
+    assert intent.performed is True and intent.entity_id == 700
+
+
 # --- закрытие автозадач ---
 
 async def test_complete_task_marks_done_with_result(amo_write):
@@ -244,7 +260,8 @@ async def test_add_note_writes_comment(amo_write):
 # --- РЕПЕТИЦИЯ: в сеть не уходит ничего ---
 
 @pytest.mark.parametrize("call", ["update", "move", "create_lead", "create_contact",
-                                  "complete_task", "note", "create_task"])
+                                  "complete_task", "note", "create_task",
+                                  "contact_number_field"])
 async def test_dry_run_sends_nothing(amo_dry, call):
     client, fake = amo_dry
 
@@ -263,6 +280,9 @@ async def test_dry_run_sends_nothing(amo_dry, call):
     elif call == "create_task":
         intent = await client.create_task(500, task_type_id=ids.TASK_TYPE_CONTACT,
                                           text="…", complete_till=1756500000)
+    elif call == "contact_number_field":
+        intent = await client.set_contact_number_field(700, field_id=ids.FIELD_CONTACT_BONUS,
+                                                       value=1000)
     else:
         intent = await client.add_note(500, "текст")
 
