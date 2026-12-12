@@ -686,3 +686,132 @@ async def test_online_contact_since_raises_pbx_error_on_status_zero(pbx_server):
     with pytest.raises(PbxError, match="history unavailable"):
         await client.contact_since(RECHECK_CLIENT, since=LAST_CALLED_AT,
                                    until=_at(LAST_TS + 600), manager_phones=RECHECK_DIALS)
+
+
+# --- Записи автообзвона лидов в окне поиска автозвонка (задача 5 ТЗ 2026-12-12) ---
+#
+# Робот автообзвона звонит лидам с той же АТС, и его запись по телефону лида может
+# попасть в окно, где автозвонок ищет свою попытку или «клиент перезвонил». Формы
+# записей — проба на АТС 12.12 (ТЗ, «Факты АТС»): с нажатием — caller_id_number
+# "0000", destination_number — телефон лида, события dtmf и перевод на 5010/5011;
+# без нажатия — accountcode "outbound", caller_id_number — телефон лида,
+# destination_number пуст, событий нет. Телефоны вымышленные.
+
+LEAD_PHONE = "79990000001"
+LEADCALL_MANAGER = "79990000002"
+
+
+def _leadcall_pressed(digit, start_ts, **overrides):
+    """Звонок робота автообзвона, лид нажал цифру (проба 12.12)."""
+    target = {"1": "5010", "2": "5011"}[digit]
+    record = {
+        "uuid": f"leadcall-{digit}",
+        "accountcode": "outbound",
+        "caller_id_number": "0000",
+        "destination_number": "+" + LEAD_PHONE,
+        "start_stamp": str(start_ts),
+        "end_stamp": str(start_ts + 20),
+        "contacted": True,
+        "user_talk_time": 15,
+        "hangup_cause": "UNALLOCATED_NUMBER",
+        "events": [
+            {"type": "dtmf", "digit": digit, "timestamp": start_ts + 12},
+            {"type": "transfer", "number": target},
+            {"type": "transfer", "number": "0000"},
+        ],
+    }
+    record.update(overrides)
+    return record
+
+
+def _leadcall_silent(start_ts):
+    """Звонок робота автообзвона, линия ответила без нажатия (проба 12.12)."""
+    return {
+        "uuid": "leadcall-silent",
+        "accountcode": "outbound",
+        "caller_id_number": "+" + LEAD_PHONE,
+        "destination_number": "",
+        "start_stamp": str(start_ts),
+        "end_stamp": str(start_ts + 3),
+        "contacted": True,
+        "user_talk_time": 3,
+        "hangup_cause": "NORMAL_CLEARING",
+        "events": [],
+    }
+
+
+#: Формы записи робота: реальные по пробе 12.12 и по одному признаку из определения
+#: `is_leadcall_record` отдельно (caller "0000" без событий; перевод на 5010/5011
+#: при другом caller).
+LEADCALL_FORMS = {
+    "pressed-1": lambda ts: _leadcall_pressed("1", ts),
+    "pressed-2": lambda ts: _leadcall_pressed("2", ts),
+    "silent": _leadcall_silent,
+    "caller-0000-only": lambda ts: _leadcall_pressed("1", ts, events=[]),
+    "transfer-5010-only": lambda ts: _leadcall_pressed("1", ts, caller_id_number=""),
+    "transfer-5011-only": lambda ts: _leadcall_pressed("2", ts, caller_id_number=""),
+}
+
+
+def _own_attempt(start_ts, **overrides):
+    """Своя попытка автозвонка: менеджер не взял, клиента не набирали."""
+    record = {
+        "uuid": "own-1",
+        "accountcode": "inbound",
+        "caller_id_number": LEADCALL_MANAGER,
+        "destination_number": LEAD_PHONE,
+        "start_stamp": str(start_ts),
+        "end_stamp": str(start_ts + 60),
+        "contacted": False,
+        "user_talk_time": 0,
+        "hangup_cause": "NO_ANSWER",
+        "events": [],
+    }
+    record.update(overrides)
+    return record
+
+
+@pytest.mark.parametrize("form", list(LEADCALL_FORMS), ids=list(LEADCALL_FORMS))
+def test_outcome_ignores_leadcall_record(form):
+    """Запись робота с тем же номером — первая в списке и ближе к попытке —
+    не принимается за свою: исход по своей записи («менеджер не взял»)."""
+    robot = LEADCALL_FORMS[form](LAST_TS + 1)
+    own = _own_attempt(LAST_TS + 5)
+    records = [robot, own]
+
+    assert outcome_from_history(records, client_phone=LEAD_PHONE) is Outcome.MANAGER_NO_ANSWER
+    assert (outcome_from_history(records, client_phone=LEAD_PHONE, called_at=LAST_CALLED_AT)
+            is Outcome.MANAGER_NO_ANSWER)
+
+
+def test_outcome_ignores_leadcall_record_only_robot_in_window():
+    """В окне только запись робота — своей попытки в истории ещё нет: None, движок подождёт."""
+    records = [_leadcall_pressed("1", LAST_TS + 1)]
+    assert outcome_from_history(records, client_phone=LEAD_PHONE,
+                                called_at=LAST_CALLED_AT) is None
+
+
+@pytest.mark.parametrize("order", ["far-first", "near-first"])
+def test_outcome_picks_nearest_to_called_at(order):
+    """Две свои записи по телефону клиента — берётся ближайшая по start_stamp к called_at.
+
+    Образец «дальней» — инцидент 05.12: отклонённая попытка автозвонка по второй
+    сделке на тот же номер, через 46 с после первой, в том же окне поиска."""
+    near = _own_attempt(LAST_TS + 2, uuid="own-near", contacted=True, user_talk_time=97,
+                        hangup_cause="NORMAL_CLEARING")
+    far = _own_attempt(LAST_TS + 46, uuid="own-far", hangup_cause="CALL_REJECTED")
+    records = [far, near] if order == "far-first" else [near, far]
+
+    assert outcome_from_history(records, client_phone=LEAD_PHONE,
+                                called_at=LAST_CALLED_AT) is Outcome.CONNECTED
+
+
+@pytest.mark.parametrize("form", list(LEADCALL_FORMS), ids=list(LEADCALL_FORMS))
+def test_contact_ignores_leadcall_record(form):
+    """Запись робота после since — не «клиент перезвонил»; настоящий звонок после неё считается."""
+    robot = LEADCALL_FORMS[form](LAST_TS + 120)
+    incoming = _client_incoming(LAST_TS + 300, caller_id_number="8" + LEAD_PHONE[1:])
+
+    assert _contact([robot], phone=LEAD_PHONE, dials=(LEADCALL_MANAGER,)) is None
+    assert (_contact([robot, incoming], phone=LEAD_PHONE, dials=(LEADCALL_MANAGER,))
+            == _at(LAST_TS + 300))

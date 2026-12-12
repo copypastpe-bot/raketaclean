@@ -377,7 +377,8 @@ class OnlinePbx:
         (см. call_now) — ищем по телефону, разобранному из id; иначе — по
         боевому uuid, который вернула АТС. Сам разбор списка записей — в
         чистой `outcome_from_history` (тестируется без сети, см.
-        tests/test_autocall_pbx.py).
+        tests/test_autocall_pbx.py); `called_at` уходит туда же — из нескольких
+        записей берётся ближайшая к попытке (задача 5 ТЗ 2026-12-12).
         """
         parsed = parse_search_id(call_id)
         client_phone = parsed[0] if parsed is not None else None
@@ -396,7 +397,8 @@ class OnlinePbx:
         records = payload.get("data")
         if not isinstance(records, list):
             records = []
-        return outcome_from_history(records, client_phone=client_phone, uuid=uuid)
+        return outcome_from_history(records, client_phone=client_phone, uuid=uuid,
+                                    called_at=called_at)
 
     async def contact_since(
         self, client_phone: str, *, since: datetime, until: datetime,
@@ -442,16 +444,54 @@ def parse_search_id(call_id: str) -> Optional[tuple[str, datetime]]:
     return phone, datetime.fromtimestamp(int(ts_raw), tz=timezone.utc)
 
 
+#: Признаки записи робота автообзвона лидов (проба на АТС 12.12, ТЗ 2026-12-12):
+#: номер звонящего у звонка с нажатием и внутренние номера кнопок «1» и «2».
+#: Свои копии, а не импорт из `adminbot.leadcall.informer`: тот импортирует отсюда.
+LEADCALL_CALLER_ID = "0000"
+LEADCALL_TRANSFER_NUMBERS = ("5010", "5011")
+
+
+def is_leadcall_record(record: Mapping[str, Any]) -> bool:
+    """Запись истории — звонок робота автообзвона лидов (задача 5 ТЗ 2026-12-12).
+
+    Автообзвон звонит лидам с той же АТС, и его запись по телефону лида может
+    попасть в окно, где автозвонок ищет свою попытку или «клиент перезвонил».
+    Признаки — по пробе 12.12, любой из трёх:
+
+    - `caller_id_number` == "0000" (звонок с нажатием);
+    - событие `transfer` на 5010 или 5011 (кнопки «1» и «2»);
+    - `accountcode` == "outbound", последние 10 цифр `caller_id_number` не пусты
+      и `destination_number` пуст (линия ответила без нажатия).
+    """
+    caller = str(record.get("caller_id_number") or "")
+    if caller == LEADCALL_CALLER_ID:
+        return True
+    events = record.get("events")
+    if isinstance(events, list):
+        for event in events:
+            if (isinstance(event, Mapping) and event.get("type") == "transfer"
+                    and str(event.get("number") or "") in LEADCALL_TRANSFER_NUMBERS):
+                return True
+    return (str(record.get("accountcode") or "") == "outbound"
+            and bool(_last10_digits(caller))
+            and not str(record.get("destination_number") or "").strip())
+
+
 def outcome_from_history(
     records: Iterable[Mapping[str, Any]],
     *, client_phone: Optional[str] = None, uuid: Optional[str] = None,
+    called_at: Optional[datetime] = None,
 ) -> Optional[Outcome]:
     """Разобрать исход попытки по записям истории АТС (чистая функция, без сети).
 
     Выбор записи попытки: по `uuid` (боевой call_id) ЛИБО по совпадению
     последних 10 цифр `destination_number` с `client_phone` — номер в истории
     встречается в разных форматах (79…/89…/+79…), поэтому сравниваем только
-    по хвосту.
+    по хвосту. Записи робота автообзвона лидов (`is_leadcall_record`) не
+    берутся никогда. Подошло несколько записей и `called_at` дан — берётся
+    ближайшая к нему по `start_stamp` (запись без разбираемого `start_stamp` —
+    последней, при равенстве — первая по списку); без `called_at` — первая,
+    как раньше (задача 5 ТЗ 2026-12-12).
 
     Правила откалиброваны на живых записях боевой АТС (стенд с владельцем
     2026-09-02, по одному прогону на исход):
@@ -478,7 +518,7 @@ def outcome_from_history(
     """
     matched: list[Mapping[str, Any]] = []
     for record in records:
-        if not isinstance(record, Mapping):
+        if not isinstance(record, Mapping) or is_leadcall_record(record):
             continue
         if uuid is not None:
             if str(record.get("uuid") or "") == uuid:
@@ -490,6 +530,14 @@ def outcome_from_history(
         return None
 
     record = matched[0]
+    if called_at is not None and len(matched) > 1:
+        called_ts = called_at.timestamp()
+
+        def distance(candidate: Mapping[str, Any]) -> float:
+            stamp = _as_stamp(candidate.get("start_stamp"))
+            return float("inf") if stamp is None else abs(stamp - called_ts)
+
+        record = min(matched, key=distance)
     if _is_true(record.get("contacted")) or _as_int(record.get("user_talk_time")) > 0:
         return Outcome.CONNECTED
     if not (record.get("end_stamp") or record.get("hangup_cause")):
@@ -520,6 +568,8 @@ def contact_from_history(
       `start_stamp` не дальше OWN_ATTEMPT_WINDOW_SEC от `since` (время прошлой
       попытки). Такая запись не считается. Звонок с номера менеджера через АТС
       позже этих 60 с считается — это уже не попытка робота;
+    - запись робота автообзвона лидов (`is_leadcall_record`) не считается
+      (задача 5 ТЗ 2026-12-12);
     - любой другой звонок с клиентом считается, даже пропущенный (решение
       владельца 5): исход звонка не смотрим.
 
@@ -537,7 +587,7 @@ def contact_from_history(
 
     earliest: Optional[int] = None
     for record in records:
-        if not isinstance(record, Mapping):
+        if not isinstance(record, Mapping) or is_leadcall_record(record):
             continue
         caller = _last10_digits(str(record.get("caller_id_number") or ""))
         destination = _last10_digits(str(record.get("destination_number") or ""))
