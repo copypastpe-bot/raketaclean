@@ -235,6 +235,7 @@ from crm import (
     set_missing_messenger_logger,
 )
 from loyalty.burn_warning import due_burns, warning_window
+from loyalty.leadcall import apply_leadcall_bonus, apply_leadcall_stop
 from loyalty.ledger import compute_state, next_burn
 from loyalty.store import LedgerLoadError, apply_manual_bonus, load_ledger, settle_client
 
@@ -376,6 +377,11 @@ AUTOCALL_CALLED_CB_PREFIX = "autocall_called:"
 # ТЗ docs/plans/2026-12-11-бонусы-предупреждение.md). Выключено: задача только
 # отмечает запуск — после включения первый день пишет ровно «через 5 дней».
 BONUS_BURN_WARNINGS_ENABLED = _env_int("BONUS_BURN_WARNINGS_ENABLED", 0) == 1
+# Автообзвон лидов (Р-20, ТЗ docs/plans/2026-12-12-автообзвон-лидов.md, задача 4):
+# раз в минуту итоги звонков админ-бота — «1» → карточка и 1000 бонусов,
+# «2» → «стоп» лиду. Выключено: цикл не запускается.
+LEADCALL_APPLY_ENABLED = _env_int("LEADCALL_APPLY_ENABLED", 0) == 1
+LEADCALL_APPLY_INTERVAL_SEC = 60
 
 # env rules
 MIN_CASH = Decimal(os.getenv("MIN_CASH", "2500"))
@@ -580,6 +586,7 @@ pending_order_reports_task: asyncio.Task | None = None  # отложенный �
 own_heartbeat_task: asyncio.Task | None = None      # пульс рабочего бота (оповещения, задача 6)
 unsorted_cards_task: asyncio.Task | None = None     # карточки «Неразобранного» админам
 order_close_task: asyncio.Task | None = None        # сторож проведения заказов
+leadcall_apply_task: asyncio.Task | None = None     # итоги автообзвона лидов
 BONUS_CHANGE_NOTIFICATIONS_ENABLED = False
 
 # === Ignore group/supergroup/channel updates; work only in private chats ===
@@ -7708,6 +7715,62 @@ async def run_address_backfill() -> None:
         await _backfill_address_for_table(
             conn, orders_table="cleaning_orders", links_table="adminbot.cleaning_links", cutoff=cutoff,
         )
+
+
+# --- Автообзвон лидов: итоги звонков админ-бота (ТЗ docs/plans/2026-12-12-автообзвон-лидов.md, задача 4) ---
+
+# Откуда брать итоги звонков и метку дня. Константы, а не имена прямо в запросе:
+# тесты подменяют их таблицами с теми же колонками в своей схеме.
+LEADCALL_CALLS_SOURCE = "adminbot.leadcall_calls"
+LEADCALL_DAYS_SOURCE = "adminbot.leadcall_days"
+
+
+async def run_leadcall_apply(now: datetime | None = None) -> None:
+    """Один проход по итогам автообзвона (фоновая задача, раз в минуту).
+
+    Только при `LEADCALL_APPLY_ENABLED`. Берёт звонки с итогом `pressed_1`/`pressed_2`,
+    которых ещё нет в `leadcall_applied`: «1» — карточка и 1000 бонусов
+    (`apply_leadcall_bonus`), «2» — «стоп» лиду (`apply_leadcall_stop`). Каждый звонок —
+    своя транзакция вместе с отметкой; сбой одного — в журнал, остальные идут дальше.
+    """
+    if pool is None or not LEADCALL_APPLY_ENABLED:
+        return
+    moment = now or datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT c.id, c.phone10, c.lead_id, c.lead_name, c.outcome, d.label
+            FROM {LEADCALL_CALLS_SOURCE} c
+            JOIN {LEADCALL_DAYS_SOURCE} d ON d.id = c.day_id
+            WHERE c.outcome IN ('pressed_1', 'pressed_2')
+              AND NOT EXISTS (SELECT 1 FROM leadcall_applied a WHERE a.call_id = c.id)
+            ORDER BY c.id
+            """
+        )
+        for row in rows:
+            phone = mask_phone_last4(row["phone10"])
+            try:
+                if row["outcome"] == "pressed_1":
+                    client_id = await apply_leadcall_bonus(
+                        conn,
+                        call_id=row["id"],
+                        phone10=row["phone10"],
+                        name=row["lead_name"],
+                        label=row["label"],
+                        now=moment,
+                    )
+                    logger.info(
+                        "Автообзвон: звонок №%s на %s — нажал «1», карточка %s, +1000 бонусов",
+                        row["id"], phone, client_id,
+                    )
+                else:
+                    action = await apply_leadcall_stop(conn, call_id=row["id"], lead_id=row["lead_id"])
+                    logger.info(
+                        "Автообзвон: звонок №%s на %s — нажал «2», %s",
+                        row["id"], phone, "стоп лиду" if action == "stop" else "лида в таблице нет",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Автообзвон: звонок №%s на %s не обработан: %s", row["id"], phone, exc)
 
 
 def _order_report_payload_from_db(value: Any) -> dict[str, Any]:
@@ -15187,7 +15250,7 @@ async def unknown(msg: Message, state: FSMContext):
     await msg.answer("Команда не распознана. Выберите действие на клавиатуре ниже.", reply_markup=kb)
 
 async def main():
-    global pool, daily_reports_task, birthday_task, bonus_correction_task, bonus_burn_warning_task, promo_task,wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task
+    global pool, daily_reports_task, birthday_task, bonus_correction_task, bonus_burn_warning_task, promo_task,wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task, leadcall_apply_task
     notification_rules = _load_notification_rules()
     pool = await asyncpg.create_pool(dsn=DB_DSN, min_size=1, max_size=5)
     dp["pool"] = pool
@@ -15260,6 +15323,10 @@ async def main():
     if address_backfill_task is None:
         address_backfill_task = asyncio.create_task(
             schedule_periodic_job(ADDRESS_BACKFILL_INTERVAL_SEC, run_address_backfill, "address_backfill")
+        )
+    if leadcall_apply_task is None and LEADCALL_APPLY_ENABLED:
+        leadcall_apply_task = asyncio.create_task(
+            schedule_periodic_job(LEADCALL_APPLY_INTERVAL_SEC, run_leadcall_apply, "leadcall_apply")
         )
     if pending_order_reports_task is None:
         pending_order_reports_task = asyncio.create_task(
