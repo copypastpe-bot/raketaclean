@@ -1,0 +1,117 @@
+"""Заказ дня автообзвона и цикл автообзвона (ТЗ 2026-12-12, задача 1).
+
+Заказ дня — строка `new` в `adminbot.leadcall_days`; её вставляет агент на
+сервере по слову владельца: сколько и каких лидов и метку кампании. Разбор
+превращает её в строки звонков (`planned`), а в репетиции — в одно сообщение
+владельцу без строк (`rehearsed`). Заказ разбирается одной транзакцией: любой
+сбой — `failed` с текстом в `last_error` и без строк звонков; сбой одного заказа
+не мешает разбирать следующие.
+
+`LeadcallLoop` — единственный цикл автообзвона: раз в 30 секунд по очереди
+зовёт свои шаги. Шаги вешаются в `main._build_leadcall` по строке на шаг.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import re
+from typing import Any, Awaitable, Callable, Iterable, Optional
+
+from adminbot.leadcall.select import (
+    KIND_PHONES, SOURCE_MANUAL, Candidate, pick)
+from adminbot.leadcall.store import LeadcallDay, load_candidates
+from adminbot.phone import for_owner, mask
+
+log = logging.getLogger("adminbot.leadcall")
+
+# Вид сообщения владельцу (см. tg/outbox.py): отчёт репетиции заказа дня.
+MAIL_LEADCALL_REHEARSAL = "leadcall_rehearsal"
+
+POLL_INTERVAL_SEC = 30
+_REHEARSAL_SHOWN = 5
+_PHONE10 = re.compile(r"[0-9]{10}")
+
+
+def rehearsal_text(day: LeadcallDay, plan: list[Candidate], fresh_phones: set[str]) -> str:
+    """Что робот обзвонил бы по заказу. Телефоны — целиком: письмо только владельцу."""
+    fresh = sum(1 for c in plan if c.phone10 in fresh_phones)
+    first = ", ".join(for_owner(c.phone10) for c in plan[:_REHEARSAL_SHOWN])
+    return (f"🧪 Репетиция автообзвона «{day.label}»: в списке {len(plan)} номеров "
+            f"({fresh} свежих, {len(plan) - fresh} старых). Первые 5: {first}.")
+
+
+def _manual_plan(day: LeadcallDay) -> list[Candidate]:
+    """Заказ `phones`: ровно номера из списка, без отбора."""
+    phones = day.phones or ()
+    if not phones:
+        raise ValueError("в заказе phones нет номеров")
+    bad = [phone for phone in phones if not _PHONE10.fullmatch(phone or "")]
+    if bad:
+        raise ValueError("в заказе phones номера не из 10 цифр: "
+                         + ", ".join(mask(phone) for phone in bad))
+    return [Candidate(phone10=phone, source=SOURCE_MANUAL, lead_id=None, client_id=None,
+                      name=None, created_at=day.created_at, fresh=False)
+            for phone in phones]
+
+
+async def process_new_days(store: Any, bot_pool: Any, mail: Any, settings: Any,
+                           rng: random.Random) -> int:
+    """Разобрать новые заказы дня. Возвращает, сколько разобрано (с неудачными)."""
+    days = await store.new_days()
+    candidates: Optional[list[Candidate]] = None
+    handled = 0
+    for day in days:
+        try:
+            if candidates is None and (settings.leadcall_dry_run or day.kind != KIND_PHONES):
+                candidates = await load_candidates(bot_pool)
+            if day.kind == KIND_PHONES:
+                plan = _manual_plan(day)
+            else:
+                plan = pick(candidates, excluded=await store.called_phones(),
+                            kind=day.kind, count=day.count, rng=rng)
+            if settings.leadcall_dry_run:
+                fresh_phones = {c.phone10 for c in candidates if c.fresh}
+                await store.mark_rehearsed(day.id, len(plan))
+                await mail.send(rehearsal_text(day, plan, fresh_phones),
+                                kind=MAIL_LEADCALL_REHEARSAL, ref=day.id)
+                log.info("Автообзвон: репетиция заказа дня №%s — %s номеров",
+                         day.id, len(plan))
+            else:
+                await store.plan_day(day.id, plan)
+                log.info("Автообзвон: заказ дня №%s разобран — %s номеров",
+                         day.id, len(plan))
+        except Exception as exc:                       # noqa: BLE001 — любой сбой разбора
+            log.exception("Автообзвон: заказ дня №%s не разобран", day.id)
+            await store.fail_day(day.id, f"{type(exc).__name__}: {exc}")
+        handled += 1
+    return handled
+
+
+class LeadcallLoop:
+    """Цикл автообзвона: раз в `poll_interval_sec` по очереди зовёт свои шаги.
+
+    Сбой шага — в лог; остальные шаги этого прохода и следующие проходы идут
+    дальше.
+    """
+
+    def __init__(self, ticks: Iterable[Callable[[], Awaitable[Any]]], *,
+                 poll_interval_sec: int = POLL_INTERVAL_SEC,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+        self.ticks = list(ticks)
+        self.poll_interval_sec = poll_interval_sec
+        self.sleep = sleep
+
+    async def run_once(self) -> None:
+        for tick in self.ticks:
+            try:
+                await tick()
+            except Exception:                          # noqa: BLE001
+                log.exception("Автообзвон: шаг %s не удался",
+                              getattr(tick, "__qualname__", tick))
+
+    async def run_forever(self, stop: Optional[asyncio.Event] = None) -> None:
+        while stop is None or not stop.is_set():
+            await self.run_once()
+            await self.sleep(self.poll_interval_sec)
