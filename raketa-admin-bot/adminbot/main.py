@@ -59,6 +59,7 @@ from adminbot.leadcall.crm import LeadcallCrm
 from adminbot.leadcall.days import LeadcallLoop
 from adminbot.leadcall.engine import LeadcallEngine
 from adminbot.leadcall.informer import InformerApi
+from adminbot.leadcall.report import LeadcallReport
 from adminbot.leadcall.store import PgLeadcallStore
 from adminbot.mail import MailBox, mail_settings_from_env
 from adminbot.phone import for_owner
@@ -820,6 +821,7 @@ def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
     ticks = [
         engine.tick,           # заказы дня, затем звонок и его итог (задача 2)
         crm.tick,              # сделки нажавшим «1» и метка 1000 в amoCRM (задача 3)
+        LeadcallReport(own_pool, bot_pool, mail).tick,   # итог дня в 20:05 МСК (задача 6)
     ]
     log.info("Автообзвон лидов: включён, режим %s",
              "репетиция" if settings.leadcall_dry_run else "БОЕВОЙ")
