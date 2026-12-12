@@ -55,6 +55,7 @@ from adminbot.control import PgControlPanel, sync_allowed
 from adminbot.feedback.store import PgFeedbackSource, PgFeedbackStore
 from adminbot.feedback.sync import FeedbackSync
 from adminbot.heartbeat import HeartbeatWriter
+from adminbot.leadcall.crm import LeadcallCrm
 from adminbot.leadcall.days import LeadcallLoop
 from adminbot.leadcall.engine import LeadcallEngine
 from adminbot.leadcall.informer import InformerApi
@@ -376,7 +377,7 @@ async def build_app(settings: Settings) -> App:
 
     # Автообзвон лидов (ТЗ 2026-12-12): свой выключатель и свой цикл; список
     # берёт из базы рабочего бота (bot_pool, только чтение).
-    leadcall = _build_leadcall(settings, bot_pool, own_pool, mail)
+    leadcall = _build_leadcall(settings, bot_pool, own_pool, mail, live_amo, rehearsal_amo)
 
     source = PgOrderSource(bot_pool, own_pool, settings.backlog_from)
     watcher = Watcher(
@@ -789,14 +790,16 @@ def _build_feedback(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
     return sync
 
 
-def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: OwnerMail):
+def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: OwnerMail,
+                    live_amo: AmoClient, rehearsal_amo: AmoClient):
     """Собрать автообзвон лидов (ТЗ 2026-12-12): один цикл раз в 30 секунд.
 
     Свой выключатель LEADCALL_ENABLED, по умолчанию выключен, и своя репетиция
     LEADCALL_DRY_RUN: в ней заказ дня даёт одно сообщение владельцу, строк
     звонков нет. Шаги цикла — по строке на шаг в `ticks`; сбой шага — в лог,
     цикл живёт дальше. Звонит автоинформатором АТС (задача 2): без ключей
-    PBX_BASE_URL/PBX_API_KEY не поднимается, как и автозвонок.
+    PBX_BASE_URL/PBX_API_KEY не поднимается, как и автозвонок. Сделки и метку
+    в amoCRM (задача 3) пишет `live_amo`; в репетиции — `rehearsal_amo`.
     """
     if not settings.leadcall_enabled:
         log.info("Автообзвон лидов: функция выключена настройкой LEADCALL_ENABLED")
@@ -811,9 +814,12 @@ def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
                                                   api_key=settings.pbx_api_key))
     engine = LeadcallEngine(store, informer, own_pool, mail, settings,
                             bot_pool=bot_pool, rng=random.Random())
+    crm = LeadcallCrm(store, rehearsal_amo if settings.leadcall_dry_run else live_amo,
+                      own_pool, mail, settings)
 
     ticks = [
         engine.tick,           # заказы дня, затем звонок и его итог (задача 2)
+        crm.tick,              # сделки нажавшим «1» и метка 1000 в amoCRM (задача 3)
     ]
     log.info("Автообзвон лидов: включён, режим %s",
              "репетиция" if settings.leadcall_dry_run else "БОЕВОЙ")
