@@ -56,6 +56,9 @@
 #                                             автозвонок: кнопка «Я уже перезвонил» в сообщении менеджеру
 #   sudo raketa-admin-bot-update --autocall-recheck-on|--autocall-recheck-off
 #                                             автозвонок: перед повтором смотреть историю АТС
+#   sudo raketa-admin-bot-update --leadcall-rehearsal                 автообзвон лидов: репетиция
+#   sudo raketa-admin-bot-update --leadcall-live                      автообзвон лидов: боевой режим
+#   sudo raketa-admin-bot-update --leadcall-off                       автообзвон лидов: выключить
 #   sudo raketa-admin-bot-update --manager-dials=8930...,8986...      телефоны менеджера: рабочий, потом личный (через запятую, без пробелов)
 #   sudo raketa-admin-bot-update --telegram-proxy=http://user:pass@host:port  трафик до Telegram через прокси вне РФ
 #   sudo raketa-admin-bot-update --telegram-proxy-off                 вернуть прямой путь до Telegram
@@ -120,6 +123,8 @@ AUTOCALL=""
 AUTOCALL_DRY=""
 AUTOCALL_BUTTON=""
 AUTOCALL_RECHECK=""
+LEADCALL=""
+LEADCALL_DRY=""
 MANAGER_DIALS=""
 TELEGRAM_PROXY=""
 TELEGRAM_PROXY_SET=""
@@ -202,6 +207,9 @@ for arg in "$@"; do
         --autocall-button-off) AUTOCALL_BUTTON=0 ;;
         --autocall-recheck-on)  AUTOCALL_RECHECK=1 ;;
         --autocall-recheck-off) AUTOCALL_RECHECK=0 ;;
+        --leadcall-off)       LEADCALL=0 ;;
+        --leadcall-rehearsal) LEADCALL=1; LEADCALL_DRY=1 ;;
+        --leadcall-live)      LEADCALL=1; LEADCALL_DRY=0 ;;
         --manager-dials=*)    MANAGER_DIALS="${arg#*=}" ;;
         --telegram-proxy=*)   TELEGRAM_PROXY="${arg#*=}"; TELEGRAM_PROXY_SET=1 ;;
         --telegram-proxy-off) TELEGRAM_PROXY=""; TELEGRAM_PROXY_SET=1 ;;
@@ -374,6 +382,8 @@ set_flag() {                                  # имя переменной, н�
 [ -n "$AUTOCALL_DRY" ] && set_flag AUTOCALL_DRY_RUN "$AUTOCALL_DRY"
 [ -n "$AUTOCALL_BUTTON" ] && set_flag AUTOCALL_MANAGER_BUTTON "$AUTOCALL_BUTTON"
 [ -n "$AUTOCALL_RECHECK" ] && set_flag AUTOCALL_PBX_RECHECK "$AUTOCALL_RECHECK"
+[ -n "$LEADCALL" ] && set_flag LEADCALL_ENABLED "$LEADCALL"
+[ -n "$LEADCALL_DRY" ] && set_flag LEADCALL_DRY_RUN "$LEADCALL_DRY"
 [ -n "$MANAGER_DIALS" ] && set_flag PBX_MANAGER_DIAL "$MANAGER_DIALS"
 
 # Доступы к почте робота лежат отдельным файлом у admin. Переносим их в настройки
@@ -588,7 +598,7 @@ fi
 
 # Диагностика ничего не меняет — перезапускать из-за неё боевую службу незачем.
 if [ -n "$GCAL_CHECK$SHOW_LEADS$SHOW_LEAD_IDS$AUTOCALL_EXAM$SHOW_STALE$CLOSE_STALE$CLOSE_NEW_LEADS$CLOSE_REPEAT_TASKS$SHOW_UNANSWERED$GCAL_FORGET$CARPETS_HELD$CARPETS_RELEASE$CARPETS_REMEMBER$CARPETS_REMEMBER_LIVE" ] && [ -z "$GCAL_RUN" ] \
-        && [ -z "$ENABLED$DRY_RUN$CARPETS$CARPETS_DRY$GCAL$GCAL_DRY$BACKLOG_FROM$AUTOCALL$AUTOCALL_DRY$AUTOCALL_BUTTON$AUTOCALL_RECHECK" ]; then
+        && [ -z "$ENABLED$DRY_RUN$CARPETS$CARPETS_DRY$GCAL$GCAL_DRY$BACKLOG_FROM$AUTOCALL$AUTOCALL_DRY$AUTOCALL_BUTTON$AUTOCALL_RECHECK$LEADCALL$LEADCALL_DRY" ]; then
     echo
     echo "Служба не перезапускалась: это была только проверка."
     exit 0

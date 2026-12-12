@@ -55,3 +55,9 @@ def test_autocall_recheck_switch_with_diagnostics_restarts():
     """--autocall-recheck-on вместе с диагностикой — служба перезапускается."""
     assert _restarts(SHOW_LEADS="1", AUTOCALL_RECHECK="1") is True
     assert _restarts(SHOW_LEADS="1", AUTOCALL_RECHECK="0") is True
+
+def test_leadcall_switch_with_diagnostics_restarts():
+    """--leadcall-off/-rehearsal/-live вместе с диагностикой — служба перезапускается."""
+    assert _restarts(SHOW_LEADS="1", LEADCALL="0") is True
+    assert _restarts(SHOW_LEADS="1", LEADCALL="1", LEADCALL_DRY="1") is True
+    assert _restarts(SHOW_LEADS="1", LEADCALL="1", LEADCALL_DRY="0") is True
