@@ -6,6 +6,7 @@
 Телефоны выдуманные (`7999000000N`).
 """
 
+import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -279,6 +280,110 @@ async def test_deal_three_failures_owner_message(pool):
     assert len(mail.sent) == 1
 
 
+async def test_note_fails_three_times_deal_kept_no_owner_message(pool, caplog):
+    """Сделка есть, примечание не записалось трижды: `created`, владельцу не пишем."""
+    day = await _day(pool)
+    call = await _call(pool, day, P1, outcome="pressed_1")
+    amo, clock, mail = CrmAmo(), Clock(msk(12)), FakeMail()
+    amo.fail_on = "add_note"
+    crm = _crm(pool, amo, clock, mail)
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+
+    for second in (0, 30):
+        clock.at = msk(12, 0, second)
+        await crm.tick()
+        row = await _row(pool, call)
+        assert row["deal_status"] == "queued" and row["deal_id"] is not None
+
+    clock.at = msk(12, 1)
+    await crm.tick()
+    row = await _row(pool, call)
+    assert row["deal_status"] == "created" and row["deal_id"] in amo.leads
+    assert len(amo.calls_of("create_lead")) == 1
+    assert mail.sent == []                            # иначе позвонят двое
+    assert f"#{row['deal_id']}" in caplog.text and "…0001" in caplog.text
+    assert "9990000001" not in caplog.text
+
+    amo.fail_on = None
+    clock.at = msk(12, 1, 30)
+    await crm.tick()                                  # сдался — примечание больше не пробует
+    assert amo.calls_of("add_note") == [] and mail.sent == []
+
+
+async def test_save_deal_fails_once_no_second_deal(pool):
+    """Сделка заведена, номер в базу не записался: повтор пишет номер, второй сделки нет."""
+    day = await _day(pool)
+    call = await _call(pool, day, P1, outcome="pressed_1")
+    amo, clock = CrmAmo(), Clock(msk(12))
+    store = PgLeadcallStore(pool)
+    real_save_deal = store.save_deal
+    broken = [RuntimeError("база недоступна")]
+
+    async def flaky_save_deal(call_id, deal_id, created_at):
+        if broken:
+            raise broken.pop()
+        await real_save_deal(call_id, deal_id, created_at)
+
+    store.save_deal = flaky_save_deal
+    crm = LeadcallCrm(store, amo, pool, FakeMail(), _settings(), now=clock)
+
+    await crm.tick()
+    row = await _row(pool, call)
+    assert len(amo.calls_of("create_lead")) == 1
+    assert (row["deal_status"], row["deal_id"]) == ("queued", None)
+
+    clock.at = msk(12, 0, 30)
+    await crm.tick()
+    row = await _row(pool, call)
+    assert len(amo.calls_of("create_lead")) == 1
+    assert row["deal_id"] in amo.leads and row["deal_status"] == "created"
+    assert row["deal_created_at"] == msk(12)          # когда сделку завели, а не когда записали
+    assert amo.calls_of("add_note") == [(row["deal_id"], note_text(msk(9, 1)))]
+
+
+def _flaky_final_status(store, **final):
+    """Запись итога (`deal_status`/`metka_status` = failed) в базу падает один раз."""
+    real_set_crm_status = store.set_crm_status
+    broken = [RuntimeError("база недоступна")]
+
+    async def set_crm_status(call_id, **fields):
+        if broken and all(fields.get(key) == value for key, value in final.items()):
+            raise broken.pop()
+        await real_set_crm_status(call_id, **fields)
+
+    store.set_crm_status = set_crm_status
+
+
+async def test_deal_failed_status_not_saved_no_new_amo_request(pool):
+    day = await _day(pool)
+    call = await _call(pool, day, P1, outcome="pressed_1")
+    amo, clock, mail = CrmAmo(), Clock(msk(12)), FakeMail()
+    attempts = []
+
+    async def broken_create_lead(**fields):
+        attempts.append(fields)
+        raise AmoError(400, "сделка не создана")
+
+    amo.create_lead = broken_create_lead
+    store = PgLeadcallStore(pool)
+    _flaky_final_status(store, deal_status="failed")
+    crm = LeadcallCrm(store, amo, pool, mail, _settings(), now=clock)
+
+    for second in (0, 30, 59):
+        clock.at = msk(12, 0, second)
+        await crm.tick()
+    assert len(attempts) == 3
+    assert (await _row(pool, call))["deal_status"] == "queued"     # итог не записался
+    assert mail.sent == []
+    amo_calls = list(amo.calls)
+
+    clock.at = msk(12, 1, 30)
+    await crm.tick()                                  # только запись итога, amoCRM не зовём
+    assert len(attempts) == 3 and amo.calls == amo_calls
+    assert (await _row(pool, call))["deal_status"] == "failed"
+    assert len(mail.sent) == 1
+
+
 # --- метка 1000 в «Бонусных баллах» контакта ---
 
 async def test_metka_all_contacts(pool):
@@ -335,6 +440,28 @@ async def test_metka_no_contact_and_failed_after_three(pool):
     row = await _row(pool, broken)
     assert row["metka_status"] == "failed" and "set_contact_number_field" in row["last_error"]
     assert mail.sent == []                            # о метке владельцу не пишем
+
+
+async def test_metka_failed_status_not_saved_no_new_amo_request(pool):
+    day = await _day(pool)
+    call = await _call(pool, day, P2, outcome="answered")
+    amo, clock = CrmAmo(), Clock(msk(12))
+    amo.contacts = [_contact(801, "+7" + P2)]
+    amo.fail_on = "set_contact_number_field"
+    store = PgLeadcallStore(pool)
+    _flaky_final_status(store, metka_status="failed")
+    crm = LeadcallCrm(store, amo, pool, FakeMail(), _settings(), now=clock)
+
+    for second in (0, 30, 59):
+        clock.at = msk(12, 0, second)
+        await crm.tick()
+    assert len(amo.calls_of("find_contacts_by_phone")) == 3
+    assert (await _row(pool, call))["metka_status"] is None         # итог не записался
+
+    clock.at = msk(12, 1, 30)
+    await crm.tick()                                  # только запись итога, amoCRM не зовём
+    assert len(amo.calls_of("find_contacts_by_phone")) == 3
+    assert (await _row(pool, call))["metka_status"] == "failed"
 
 
 async def test_rehearsal_touches_nothing(pool):

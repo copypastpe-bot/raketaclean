@@ -16,9 +16,14 @@
 таких контактов нет — `no_contact`. Окна у метки нет.
 
 Сбой — повтор следующим проходом; три подряд — `failed`, по сделке ещё и
-сообщение владельцу. Счётчики сбоев живут в памяти процесса: перезапуск даёт
-строке ещё до трёх попыток (решение координатора). Текст ошибки в журнал и в
-`last_error` — с телефонами под маской.
+сообщение владельцу. Сделка при этом уже заведена (не вышло только примечание) —
+`created` без сообщения: её ведёт автозвонок, иначе человеку позвонят двое.
+Счётчик сбоев сбрасывается только после записи итога в базу: итог не записался —
+следующий проход пишет только его, amoCRM не зовёт. Номер заведённой сделки
+помнится по строке до записи в базу: повтор второй сделки не заводит.
+Счётчики и номера живут в памяти процесса: перезапуск даёт строке ещё до трёх
+попыток (решение координатора). Текст ошибки в журнал и в `last_error` — с
+телефонами под маской.
 
 Репетиция (`LEADCALL_DRY_RUN`) строк звонков не заводит, поэтому шаг в ней
 ничего не делает — ни amoCRM, ни базы; клиент амо у неё всё равно
@@ -93,8 +98,14 @@ class LeadcallCrm:
         self.mail = mail
         self.settings = settings
         self.now = now
+        # Сбои подряд и текст последнего — по строке; живут, пока итог не записан.
         self._deal_failures: dict[int, int] = {}
+        self._deal_errors: dict[int, str] = {}
         self._metka_failures: dict[int, int] = {}
+        self._metka_errors: dict[int, str] = {}
+        # Заведённая сделка по строке (номер, когда заведена): запись номера
+        # в базу могла не пройти, а повтор не должен заводить вторую.
+        self._made_deals: dict[int, tuple[int, datetime]] = {}
         # Контакт сделки по строке: заведённый контакт амо находит по телефону
         # не сразу, а повтор после сбоя не должен заводить второй.
         self._contacts: dict[int, int] = {}
@@ -125,28 +136,34 @@ class LeadcallCrm:
             await self._deal(call, now)
 
     async def _deal(self, call: LeadcallCrmCall, now: datetime) -> None:
+        if self._deal_failures.get(call.id, 0) >= MAX_ATTEMPTS:
+            await self._deal_give_up(call)             # итог не записан — только он
+            return
         deal_id = call.deal_id
         try:
             if deal_id is None:
-                contact_id = await self._deal_contact(call)
-                intent = await self.amo.create_lead(
-                    name=call.label, pipeline_id=ids.PIPELINE_PRIMARY,
-                    status_id=ids.PRIM_STAGE_NEW_LEAD, contact_id=contact_id,
-                    custom_fields=[enum_field(ids.FIELD_SOURCE, ids.SOURCE_ENUM_ACTIVE_SALE)],
-                    tags=[PROMO_TAG, LEADCALL_TAG])
-                if intent.entity_id is None:
-                    raise RuntimeError("amoCRM не вернула номер новой сделки")
-                deal_id = intent.entity_id
+                made = self._made_deals.get(call.id)
+                if made is None:
+                    contact_id = await self._deal_contact(call)
+                    intent = await self.amo.create_lead(
+                        name=call.label, pipeline_id=ids.PIPELINE_PRIMARY,
+                        status_id=ids.PRIM_STAGE_NEW_LEAD, contact_id=contact_id,
+                        custom_fields=[enum_field(ids.FIELD_SOURCE,
+                                                  ids.SOURCE_ENUM_ACTIVE_SALE)],
+                        tags=[PROMO_TAG, LEADCALL_TAG])
+                    if intent.entity_id is None:
+                        raise RuntimeError("amoCRM не вернула номер новой сделки")
+                    made = self._made_deals[call.id] = (intent.entity_id, now)
+                deal_id = made[0]
                 # Номер сделки — в базу сразу: повтор заведёт только примечание.
-                await self.store.save_deal(call.id, deal_id, now)
+                await self.store.save_deal(call.id, deal_id, made[1])
             pressed_at = call.finished_at or call.started_at or now
             await self.amo.add_note(deal_id, note_text(pressed_at))
             await self.store.set_crm_status(call.id, deal_status=DEAL_CREATED)
         except Exception as exc:                       # noqa: BLE001 — сбой CRM или базы
             await self._deal_failed(call, exc)
             return
-        self._deal_failures.pop(call.id, None)
-        self._contacts.pop(call.id, None)
+        self._forget_deal(call.id)
         log.info("Автообзвон: звонок №%s на %s — сделка #%s заведена", call.id,
                  mask(call.phone10), deal_id)
 
@@ -167,17 +184,45 @@ class LeadcallCrm:
     async def _deal_failed(self, call: LeadcallCrmCall, exc: Exception) -> None:
         attempts = self._deal_failures.get(call.id, 0) + 1
         error = _error_text(exc)
+        self._deal_failures[call.id] = attempts
+        self._deal_errors[call.id] = error
         log.warning("Автообзвон: звонок №%s на %s — сделка, попытка %s/%s не удалась: %s",
                     call.id, mask(call.phone10), attempts, MAX_ATTEMPTS, error)
         if attempts < MAX_ATTEMPTS:
-            self._deal_failures[call.id] = attempts
             await self._save_quietly(call, error=error)
             return
-        self._deal_failures.pop(call.id, None)
-        self._contacts.pop(call.id, None)
-        # Владельцу — только если строка и правда сдалась: иначе позвонят двое.
-        if await self._save_quietly(call, deal_status=DEAL_FAILED, error=error):
+        await self._deal_give_up(call)
+
+    async def _deal_give_up(self, call: LeadcallCrmCall) -> None:
+        """Три сбоя подряд: итог в базу; не записался — счётчик остаётся до повтора.
+
+        Сделки нет — `failed` и сообщение владельцу. Сделка есть (не вышло только
+        примечание) — `created` без сообщения: её ведёт автозвонок, иначе позвонят двое.
+        """
+        error = self._deal_errors.get(call.id, "")
+        made = self._made_deals.get(call.id)
+        deal_id = call.deal_id if call.deal_id is not None else (made[0] if made else None)
+        try:
+            if deal_id is None:
+                await self.store.set_crm_status(call.id, deal_status=DEAL_FAILED, error=error)
+            else:
+                if call.deal_id is None:
+                    await self.store.save_deal(call.id, deal_id, made[1])
+                await self.store.set_crm_status(call.id, deal_status=DEAL_CREATED, error=error)
+        except Exception as exc:                       # noqa: BLE001 — повтор следующим проходом
+            log.error("Автообзвон: звонок №%s — итог по сделке не записан\n%s",
+                      call.id, _trace(exc))
+            return
+        self._forget_deal(call.id)
+        if deal_id is None:
             await self._tell_owner(call, error)
+        else:
+            log.warning("Автообзвон: звонок №%s на %s — сделка #%s есть, примечание не "
+                        "записано: %s", call.id, mask(call.phone10), deal_id, error)
+
+    def _forget_deal(self, call_id: int) -> None:
+        for memory in (self._deal_failures, self._deal_errors, self._contacts, self._made_deals):
+            memory.pop(call_id, None)
 
     async def _tell_owner(self, call: LeadcallCrmCall, error: str) -> None:
         try:
@@ -191,6 +236,9 @@ class LeadcallCrm:
 
     async def _metka(self) -> None:
         for call in await self.store.pending_metka():
+            if self._metka_failures.get(call.id, 0) >= MAX_ATTEMPTS:
+                await self._metka_give_up(call)        # итог не записан — только он
+                continue
             try:
                 contact_ids = await self._contacts_with_phone(call.phone10)
                 for contact_id in contact_ids:
@@ -201,21 +249,31 @@ class LeadcallCrm:
             except Exception as exc:                   # noqa: BLE001 — сбой CRM или базы
                 await self._metka_failed(call, exc)
                 continue
-            self._metka_failures.pop(call.id, None)
+            self._forget_metka(call.id)
             log.info("Автообзвон: звонок №%s на %s — метка %s, контактов %s", call.id,
                      mask(call.phone10), status, len(contact_ids))
 
     async def _metka_failed(self, call: LeadcallCrmCall, exc: Exception) -> None:
         attempts = self._metka_failures.get(call.id, 0) + 1
         error = _error_text(exc)
+        self._metka_failures[call.id] = attempts
+        self._metka_errors[call.id] = error
         log.warning("Автообзвон: звонок №%s на %s — метка, попытка %s/%s не удалась: %s",
                     call.id, mask(call.phone10), attempts, MAX_ATTEMPTS, error)
         if attempts < MAX_ATTEMPTS:
-            self._metka_failures[call.id] = attempts
             await self._save_quietly(call, error=error)
             return
-        self._metka_failures.pop(call.id, None)
-        await self._save_quietly(call, metka_status=METKA_FAILED, error=error)
+        await self._metka_give_up(call)
+
+    async def _metka_give_up(self, call: LeadcallCrmCall) -> None:
+        """Три сбоя подряд: `failed` в базу; не записался — счётчик остаётся до повтора."""
+        if await self._save_quietly(call, metka_status=METKA_FAILED,
+                                    error=self._metka_errors.get(call.id)):
+            self._forget_metka(call.id)
+
+    def _forget_metka(self, call_id: int) -> None:
+        self._metka_failures.pop(call_id, None)
+        self._metka_errors.pop(call_id, None)
 
     # --- общее ---
 
