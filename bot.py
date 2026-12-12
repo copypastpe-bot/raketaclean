@@ -5560,6 +5560,16 @@ def mask_phone_last4(phone: str | None) -> str:
         return f"…{d[-4:]}"
     return "…"
 
+_PHONE_IN_TEXT = re.compile(
+    r"(?<!\d)(?:\+?\d{10,}"
+    r"|(?:(?:\+7|8|7)[\s(\-]*)?\d{3}[\s)\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2})(?!\d)"
+)
+
+
+def mask_phones_in_text(text: str) -> str:
+    return _PHONE_IN_TEXT.sub(lambda m: mask_phone_last4(m.group(0)), text)
+
+
 def extract_street(addr: str | None) -> str | None:
     """
     Возвращает только название улицы из адреса, если удаётся.
@@ -7770,7 +7780,8 @@ async def run_leadcall_apply(now: datetime | None = None) -> None:
                         row["id"], phone, "стоп лиду" if action == "stop" else "лида в таблице нет",
                     )
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Автообзвон: звонок №%s на %s не обработан: %s", row["id"], phone, exc)
+                logger.warning("Автообзвон: звонок №%s на %s не обработан: %s", row["id"], phone,
+                               mask_phones_in_text(f"{type(exc).__name__}: {exc}"))
 
 
 def _order_report_payload_from_db(value: Any) -> dict[str, Any]:

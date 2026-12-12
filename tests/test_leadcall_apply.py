@@ -327,5 +327,17 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(applied[0]["client_id"])
 
 
+class MaskPhonesInTextTest(unittest.TestCase):
+    def test_masks_phones_keeps_dates_and_ids(self):
+        text = ("DETAIL: +7 999 000-00-01 и 79990000001; "
+                "2026-12-12 15:00:00, лид 1407397")
+        out = bot.mask_phones_in_text(text)
+        self.assertEqual(out.count("…0001"), 2)
+        self.assertNotIn("9990000001", out)
+        self.assertNotIn("999 000", out)
+        self.assertIn("2026-12-12 15:00:00", out)
+        self.assertIn("1407397", out)
+
+
 if __name__ == "__main__":
     unittest.main()
