@@ -20,7 +20,7 @@ import pytest
 from adminbot import db
 from adminbot.config import Settings
 from adminbot.leadcall.days import (
-    MAIL_LEADCALL_REHEARSAL, LeadcallLoop, process_new_days)
+    MAIL_LEADCALL_DAY_FAILED, MAIL_LEADCALL_REHEARSAL, LeadcallLoop, process_new_days)
 from adminbot.leadcall.select import Candidate
 from adminbot.leadcall.store import PgLeadcallStore, load_candidates
 
@@ -279,11 +279,20 @@ async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool, caplog):
     broken = await _day(pool, "phones", 2, phones=["9990000002", "9990000001"])
     bad_format = await _day(pool, "phones", 1, phones=["+79990000003"])
     good = await _day(pool, "phones", 1, phones=["9990000004"])
+    mail = FakeMail()
 
-    handled = await process_new_days(store, pool, FakeMail(), _settings(dry_run=False),
+    handled = await process_new_days(store, pool, mail, _settings(dry_run=False),
                                      random.Random(1))
 
     assert handled == 3
+    # Р-26 (2): по каждому неразобранному заказу — одно сообщение владельцу сразу,
+    # причина — тот же текст, что в last_error (телефоны замаскированы).
+    assert mail.sent == [
+        (f"⚠️ Автообзвон «Автообзвон — 1 — лиды»: заказ №{day_id} не запущен. "
+         f"Причина: {(await _day_row(pool, day_id))['last_error']}.",
+         MAIL_LEADCALL_DAY_FAILED, day_id)
+        for day_id in (broken, bad_format)]
+    assert "9990000003" not in mail.sent[1][0] and "…0003" in mail.sent[1][0]
     broken_error = (await _day_row(pool, broken))["last_error"]
     assert "9990000001" not in broken_error and "…0001" in broken_error
     assert "9990000001" not in caplog.text and "…0001" in caplog.text

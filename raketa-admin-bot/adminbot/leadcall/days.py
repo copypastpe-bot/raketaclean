@@ -4,8 +4,8 @@
 сервере по слову владельца: сколько и каких лидов и метку кампании. Разбор
 превращает её в строки звонков (`planned`), а в репетиции — в одно сообщение
 владельцу без строк (`rehearsed`). Заказ разбирается одной транзакцией: любой
-сбой — `failed` с текстом в `last_error` и без строк звонков; сбой одного заказа
-не мешает разбирать следующие.
+сбой — `failed` с текстом в `last_error`, без строк звонков и с одним сообщением
+владельцу (Р-26 (2)); сбой одного заказа не мешает разбирать следующие.
 
 `LeadcallLoop` — единственный цикл автообзвона: раз в 30 секунд по очереди
 зовёт свои шаги. Шаги вешаются в `main._build_leadcall` по строке на шаг.
@@ -27,8 +27,10 @@ from adminbot.phone import for_owner, mask, mask_in_text
 
 log = logging.getLogger("adminbot.leadcall")
 
-# Вид сообщения владельцу (см. tg/outbox.py): отчёт репетиции заказа дня.
+# Виды сообщений владельцу (см. tg/outbox.py): отчёт репетиции заказа дня и
+# заказ дня, который не разобрался (Р-26 (2)).
 MAIL_LEADCALL_REHEARSAL = "leadcall_rehearsal"
+MAIL_LEADCALL_DAY_FAILED = "leadcall_day_failed"
 
 POLL_INTERVAL_SEC = 30
 _REHEARSAL_SHOWN = 5
@@ -41,6 +43,11 @@ def rehearsal_text(day: LeadcallDay, plan: list[Candidate], fresh_phones: set[st
     first = ", ".join(for_owner(c.phone10) for c in plan[:_REHEARSAL_SHOWN])
     return (f"🧪 Репетиция автообзвона «{day.label}»: в списке {len(plan)} номеров "
             f"({fresh} свежих, {len(plan) - fresh} старых). Первые 5: {first}.")
+
+
+def day_failed_text(day: LeadcallDay, error: str) -> str:
+    """Заказ дня не разобрался (Р-26 (2)): причина — тот же текст, что в `last_error`."""
+    return f"⚠️ Автообзвон «{day.label}»: заказ №{day.id} не запущен. Причина: {error}."
 
 
 def _manual_plan(day: LeadcallDay) -> list[Candidate]:
@@ -86,7 +93,10 @@ async def process_new_days(store: Any, bot_pool: Any, mail: Any, settings: Any,
         except Exception as exc:                       # noqa: BLE001 — любой сбой разбора
             log.error("Автообзвон: заказ дня №%s не разобран\n%s", day.id,
                       mask_in_text("".join(traceback.format_exception(exc))))
-            await store.fail_day(day.id, mask_in_text(f"{type(exc).__name__}: {exc}"))
+            error = mask_in_text(f"{type(exc).__name__}: {exc}")
+            await store.fail_day(day.id, error)
+            await mail.send(day_failed_text(day, error), kind=MAIL_LEADCALL_DAY_FAILED,
+                            ref=day.id)
         handled += 1
     return handled
 
