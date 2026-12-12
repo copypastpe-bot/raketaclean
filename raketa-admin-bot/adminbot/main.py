@@ -283,6 +283,12 @@ class App:
         pbx = getattr(getattr(self.autocall_watcher, "engine", None), "pbx", None)
         if pbx is not None and hasattr(pbx, "close"):
             await pbx.close()
+        # Свой клиент АТС автообзвона лидов (ТЗ 2026-12-12) — у движка звонков, шага цикла.
+        for tick in getattr(self.leadcall, "ticks", ()):
+            informer = getattr(getattr(tick, "__self__", None), "informer", None)
+            pbx = getattr(informer, "pbx", None)
+            if pbx is not None and hasattr(pbx, "close"):
+                await pbx.close()
         await self.bot.session.close()
         if self.autocall_manager_bot is not None:
             await self.autocall_manager_bot.session.close()

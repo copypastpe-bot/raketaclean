@@ -421,6 +421,26 @@ async def test_close_closes_google_and_pbx_sessions():
     assert token.closed and calendar.closed and pbx.closed
 
 
+async def test_close_closes_leadcall_pbx_session():
+    """У автообзвона лидов (ТЗ 2026-12-12) свой клиент АТС — он закрывается с сервисом."""
+    from types import SimpleNamespace
+    from adminbot.leadcall.days import LeadcallLoop
+    from adminbot.leadcall.engine import LeadcallEngine
+
+    async def other_tick():
+        pass
+
+    pbx = FakeClosable()
+    engine = LeadcallEngine(None, SimpleNamespace(pbx=pbx), None, None, None, bot_pool=None)
+    app = App(settings=None, bot_pool=FakePool(), own_pool=FakePool(), amo_clients=(),
+              bot=FakeBot(), dispatcher=None, watcher=None, reconciler=None,
+              stop=asyncio.Event(), leadcall=LeadcallLoop([engine.tick, other_tick]))
+
+    await app.close()
+
+    assert pbx.closed
+
+
 # --- разбор удалений (задача 5/7, ТЗ 2026-09-17): свой выключатель и письмо владельцу ---
 
 def _minimal_settings(**overrides):
