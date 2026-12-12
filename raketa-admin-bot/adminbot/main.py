@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import signal
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -54,6 +55,8 @@ from adminbot.control import PgControlPanel, sync_allowed
 from adminbot.feedback.store import PgFeedbackSource, PgFeedbackStore
 from adminbot.feedback.sync import FeedbackSync
 from adminbot.heartbeat import HeartbeatWriter
+from adminbot.leadcall.days import LeadcallLoop, process_new_days
+from adminbot.leadcall.store import PgLeadcallStore
 from adminbot.mail import MailBox, mail_settings_from_env
 from adminbot.phone import for_owner
 from adminbot.promo_callback.store import PgPromoCallbackSource, PgPromoCallbackStore
@@ -167,6 +170,8 @@ class App:
     # «Повторный заказ» по оценке клиента (ТЗ 2026-09-28, задача 4): свой
     # выключатель, поэтому обычно пусто.
     feedback: Optional[Any] = None
+    # Автообзвон лидов (ТЗ 2026-12-12): свой выключатель, поэтому обычно пусто.
+    leadcall: Optional[Any] = None
     # Отдельный send-only бот для сообщений менеджеру (WORKER_TG_TOKEN) — не участвует
     # в опросе, но его aiohttp-сессия открывается лениво при первой отправке и должна
     # закрыться вместе с сервисом, как и сессия self.bot.
@@ -221,6 +226,9 @@ class App:
         if self.feedback is not None:
             background.append(asyncio.create_task(
                 self.feedback.run_forever(self.stop), name="feedback"))
+        if self.leadcall is not None:
+            background.append(asyncio.create_task(
+                self.leadcall.run_forever(self.stop), name="leadcall"))
         if self.mail is not None:
             background.append(asyncio.create_task(
                 self.mail.run_forever(self.stop), name="mail"))
@@ -357,6 +365,10 @@ async def build_app(settings: Settings) -> App:
     # выключатель и свой цикл, источник — связка сделки реализации (own_pool)
     # и оценка клиента (bot_pool, только чтение).
     feedback = _build_feedback(settings, bot_pool, own_pool, mail, live_amo, rehearsal_amo)
+
+    # Автообзвон лидов (ТЗ 2026-12-12): свой выключатель и свой цикл; список
+    # берёт из базы рабочего бота (bot_pool, только чтение).
+    leadcall = _build_leadcall(settings, bot_pool, own_pool, mail)
 
     source = PgOrderSource(bot_pool, own_pool, settings.backlog_from)
     watcher = Watcher(
@@ -532,6 +544,7 @@ async def build_app(settings: Settings) -> App:
                wire_payment=wire_payment,
                promo_callback=promo_callback,
                feedback=feedback,
+               leadcall=leadcall,
                mail=mail,
                heartbeat=heartbeat,
                stop=asyncio.Event())
@@ -766,6 +779,32 @@ def _build_feedback(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
     log.info("«Повторный заказ» по оценке: включена, режим %s",
              "репетиция" if dry_run else "БОЕВОЙ")
     return sync
+
+
+def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: OwnerMail):
+    """Собрать автообзвон лидов (ТЗ 2026-12-12): один цикл раз в 30 секунд.
+
+    Свой выключатель LEADCALL_ENABLED, по умолчанию выключен, и своя репетиция
+    LEADCALL_DRY_RUN: в ней заказ дня даёт одно сообщение владельцу, строк
+    звонков нет. Шаги цикла — по строке на шаг в `ticks`; сбой шага — в лог,
+    цикл живёт дальше.
+    """
+    if not settings.leadcall_enabled:
+        log.info("Автообзвон лидов: функция выключена настройкой LEADCALL_ENABLED")
+        return None
+
+    store = PgLeadcallStore(own_pool)
+    rng = random.Random()
+
+    async def process_days() -> None:
+        await process_new_days(store, bot_pool, mail, settings, rng)
+
+    ticks = [
+        process_days,          # задача 2 заменит на свой engine.tick: он зовёт разбор первым
+    ]
+    log.info("Автообзвон лидов: включён, режим %s",
+             "репетиция" if settings.leadcall_dry_run else "БОЕВОЙ")
+    return LeadcallLoop(ticks)
 
 
 def _build_carpets(settings: Settings, own_pool: Any, mail: OwnerMail,
