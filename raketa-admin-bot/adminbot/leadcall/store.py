@@ -102,6 +102,30 @@ class LeadcallDay:
     status: str
 
 
+@dataclass(frozen=True)
+class LeadcallCall:
+    """Строка звонка `adminbot.leadcall_calls` — то, что нужно циклу звонков."""
+
+    id: int
+    day_id: int
+    phone10: str
+    status: str
+    informer_id: Optional[str]
+    started_at: Optional[datetime]
+    finished_at: Optional[datetime]
+
+
+_CALL_COLUMNS = "c.id, c.day_id, c.phone10, c.status, c.informer_id, c.started_at, c.finished_at"
+
+
+def _call(row: Optional[asyncpg.Record]) -> Optional[LeadcallCall]:
+    if row is None:
+        return None
+    return LeadcallCall(id=row["id"], day_id=row["day_id"], phone10=row["phone10"],
+                        status=row["status"], informer_id=row["informer_id"],
+                        started_at=row["started_at"], finished_at=row["finished_at"])
+
+
 class PgLeadcallStore:
     """Своё состояние в схеме `adminbot`. Пишет через `own_pool`."""
 
@@ -168,3 +192,95 @@ class PgLeadcallStore:
                 SET status = 'failed', last_error = $2, processed_at = now()
                 WHERE id = $1
                 """, day_id, error)
+
+    # --- звонки (задача 2) ---
+
+    async def active_call(self) -> Optional[LeadcallCall]:
+        """Звонок, который ещё идёт: набор или ожидание истории."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT {_CALL_COLUMNS} FROM adminbot.leadcall_calls c "
+                "WHERE c.status IN ('dialing', 'waiting_history') ORDER BY c.id LIMIT 1")
+        return _call(row)
+
+    async def next_planned(self) -> Optional[LeadcallCall]:
+        """Следующий номер: старший заказ дня, затем порядок строк."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT {_CALL_COLUMNS} FROM adminbot.leadcall_calls c "
+                "JOIN adminbot.leadcall_days d ON d.id = c.day_id "
+                "WHERE c.status = 'planned' ORDER BY d.created_at, c.day_id, c.id LIMIT 1")
+        return _call(row)
+
+    async def last_started_at(self) -> Optional[datetime]:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval("SELECT max(started_at) FROM adminbot.leadcall_calls")
+
+    async def autocall_busy(self) -> bool:
+        """Автозвонок сейчас кому-то звонит (`adminbot.autocall_leads`, `calling`)."""
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM adminbot.autocall_leads WHERE status = 'calling')")
+
+    async def start_dialing(self, call_id: int, started_at: datetime) -> bool:
+        """Намерение позвонить — до команды АТС. False — строку уже кто-то взял."""
+        async with self.pool.acquire() as conn:
+            done = await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls
+                SET status = 'dialing', started_at = $2, updated_at = now()
+                WHERE id = $1 AND status = 'planned'
+                """, call_id, started_at)
+        return done.endswith(" 1")
+
+    async def set_informer(self, call_id: int, informer_id: str) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE adminbot.leadcall_calls SET informer_id = $2, updated_at = now() "
+                "WHERE id = $1", call_id, informer_id)
+
+    async def wait_history(self, call_id: int, finished_at: datetime) -> None:
+        """Линия ответила — ждём в истории АТС, какую цифру нажали."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls
+                SET status = 'waiting_history', answered = TRUE, finished_at = $2,
+                    updated_at = now()
+                WHERE id = $1
+                """, call_id, finished_at)
+
+    async def finish_call(self, call_id: int, *, outcome: str, digit: Optional[str] = None,
+                          answered: Optional[bool] = None,
+                          finished_at: Optional[datetime] = None) -> None:
+        """Итог звонка; нажавшему «1» — сделка в очередь (её заводит задача 3)."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls
+                SET status = 'done', outcome = $2, digit = $3,
+                    answered = coalesce($4, answered),
+                    finished_at = coalesce($5, finished_at),
+                    deal_status = CASE WHEN $2 = 'pressed_1' THEN 'queued' ELSE deal_status END,
+                    updated_at = now()
+                WHERE id = $1
+                """, call_id, outcome, digit, answered, finished_at)
+
+    async def fail_call(self, call_id: int, error: str) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE adminbot.leadcall_calls SET status = 'failed', last_error = $2, "
+                "updated_at = now() WHERE id = $1", call_id, error)
+
+    async def expire_planned(self, created_before: Optional[datetime]) -> int:
+        """`planned` → `not_reached`: заказов дня старше `created_before`, None — все."""
+        async with self.pool.acquire() as conn:
+            done = await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls c
+                SET status = 'not_reached', updated_at = now()
+                FROM adminbot.leadcall_days d
+                WHERE d.id = c.day_id AND c.status = 'planned'
+                  AND ($1::timestamptz IS NULL OR d.created_at < $1)
+                """, created_before)
+        return int(done.split()[-1])

@@ -55,7 +55,9 @@ from adminbot.control import PgControlPanel, sync_allowed
 from adminbot.feedback.store import PgFeedbackSource, PgFeedbackStore
 from adminbot.feedback.sync import FeedbackSync
 from adminbot.heartbeat import HeartbeatWriter
-from adminbot.leadcall.days import LeadcallLoop, process_new_days
+from adminbot.leadcall.days import LeadcallLoop
+from adminbot.leadcall.engine import LeadcallEngine
+from adminbot.leadcall.informer import InformerApi
 from adminbot.leadcall.store import PgLeadcallStore
 from adminbot.mail import MailBox, mail_settings_from_env
 from adminbot.phone import for_owner
@@ -787,20 +789,25 @@ def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
     Свой выключатель LEADCALL_ENABLED, по умолчанию выключен, и своя репетиция
     LEADCALL_DRY_RUN: в ней заказ дня даёт одно сообщение владельцу, строк
     звонков нет. Шаги цикла — по строке на шаг в `ticks`; сбой шага — в лог,
-    цикл живёт дальше.
+    цикл живёт дальше. Звонит автоинформатором АТС (задача 2): без ключей
+    PBX_BASE_URL/PBX_API_KEY не поднимается, как и автозвонок.
     """
     if not settings.leadcall_enabled:
         log.info("Автообзвон лидов: функция выключена настройкой LEADCALL_ENABLED")
         return None
+    if not (settings.pbx_base_url and settings.pbx_api_key):
+        log.warning("Автообзвон лидов не поднят: не заданы PBX_BASE_URL/PBX_API_KEY")
+        return None
 
     store = PgLeadcallStore(own_pool)
-    rng = random.Random()
-
-    async def process_days() -> None:
-        await process_new_days(store, bot_pool, mail, settings, rng)
+    # Свой клиент АТС: клиент автозвонка живёт внутри его сборки.
+    informer = InformerApi(autocall_pbx.OnlinePbx(base_url=settings.pbx_base_url,
+                                                  api_key=settings.pbx_api_key))
+    engine = LeadcallEngine(store, informer, own_pool, mail, settings,
+                            bot_pool=bot_pool, rng=random.Random())
 
     ticks = [
-        process_days,          # задача 2 заменит на свой engine.tick: он зовёт разбор первым
+        engine.tick,           # заказы дня, затем звонок и его итог (задача 2)
     ]
     log.info("Автообзвон лидов: включён, режим %s",
              "репетиция" if settings.leadcall_dry_run else "БОЕВОЙ")
