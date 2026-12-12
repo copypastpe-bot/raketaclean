@@ -26,3 +26,15 @@ def test_mask_in_text():
         "Key (phone10)=(…4567) already exists."
     assert mask_in_text("звонок на +79991234567 и 79991234568") == "звонок на …4567 и …4568"
     assert mask_in_text("заказ 1407397, сумма 3300") == "заказ 1407397, сумма 3300"
+
+
+def test_mask_in_text_separators():
+    for raw in ("+7 960 186-10-67", "8(960)186-10-67", "+7 (960) 186 10 67",
+                "79601861067", "9601861067"):
+        out = mask_in_text(f"клиент {raw} не ответил")
+        assert out == "клиент …1067 не ответил", (raw, out)
+
+
+def test_mask_in_text_leaves_non_phones():
+    for s in ("2026-12-12 15:00:00", "1407397", "line 115", "id 31751909"):
+        assert mask_in_text(s) == s, s

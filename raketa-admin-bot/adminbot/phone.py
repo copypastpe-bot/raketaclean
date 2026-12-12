@@ -75,16 +75,20 @@ def mask(raw: Optional[str]) -> str:
     return "…" + digits[-4:]
 
 
-_LONG_NUMBER = re.compile(r"\+?\d{10,}")
+_PHONE_IN_TEXT = re.compile(
+    r"(?<!\d)(?:\+?\d{10,}"
+    r"|(?:(?:\+7|8|7)[\s(\-]*)?\d{3}[\s)\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2})(?!\d)"
+)
 
 
 def mask_in_text(text: str) -> str:
     """Замаскировать все телефоны внутри текста (текст ошибки, трассировка).
 
-    Последовательность из 10 и более цифр, с `+` или без, заменяется на mask().
+    Номер из 10 и более цифр подряд или российский номер с пробелами, скобками
+    и дефисами заменяется на mask(). Даты и короткие числа остаются как есть.
     Короткие числа (id, суммы) остаются как есть.
     """
-    return _LONG_NUMBER.sub(lambda m: mask(m.group(0)), text)
+    return _PHONE_IN_TEXT.sub(lambda m: mask(m.group(0)), text)
 
 
 def for_owner(raw: Optional[str]) -> str:
