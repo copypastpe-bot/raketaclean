@@ -77,6 +77,20 @@ def test_other_phone_ignored():
     assert digit_from_history(records, phone10=PHONE10, since=STARTED) == (False, None)
 
 
+def test_autocall_and_incoming_on_trunk_ignored():
+    """Тот же шлюз …7523: звонок автозвонка и входящий от лида — не запись обзвона."""
+    autocall = {"accountcode": "outbound", "caller_id_number": "100",
+                "destination_number": "+7" + PHONE10, "gateway": TRUNK,
+                "start_stamp": str(T0 + 40),
+                "events": [{"type": "dtmf", "digit": "1", "timestamp": str(T0 + 50)}]}
+    incoming = {"accountcode": "inbound", "caller_id_number": "+7" + PHONE10,
+                "destination_number": "", "gateway": TRUNK, "start_stamp": str(T0 + 45),
+                "events": [{"type": "dtmf", "digit": "2", "timestamp": str(T0 + 52)}]}
+
+    assert digit_from_history([autocall], phone10=PHONE10, since=STARTED) == (False, None)
+    assert digit_from_history([incoming], phone10=PHONE10, since=STARTED) == (False, None)
+
+
 def test_outcome_for_table():
     assert outcome_for(False, False, None) == "no_answer"
     assert outcome_for(False, True, "1") == "no_answer"

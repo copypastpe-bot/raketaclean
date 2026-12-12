@@ -42,6 +42,9 @@ WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun
 
 # Своя запись робота в истории — не раньше старта звонка минус это.
 OWN_RECORD_SLACK_SEC = 60
+# Признаки записи робота в истории (проба 12.12).
+ROBOT_ACCOUNTCODE = "outbound"
+ROBOT_CALLER_PRESSED = "0000"
 
 _NOT_FOUND = "AUTO_INFORMERS_NOT_FOUND"
 
@@ -155,10 +158,13 @@ def digit_from_history(records: Iterable[Mapping[str, Any]], *, phone10: str,
                        trunk: str = DEFAULT_LEADCALL_TRUNK_NUMBER) -> tuple[bool, Optional[str]]:
     """(нашлась ли запись звонка робота, первая нажатая цифра или None).
 
-    Запись робота — `gateway` оканчивается на номер обзвона, последние 10 цифр
-    `destination_number` или `caller_id_number` равны `phone10` (с нажатием
-    телефон лида в destination, без нажатия — в caller), `start_stamp` не
-    раньше `since` минус минута. Цифра — первое событие `dtmf` по `timestamp`.
+    Запись робота — только две формы из пробы 12.12, обе с `accountcode=outbound`
+    и `gateway`, оканчивающимся на номер обзвона: с нажатием — `caller_id_number`
+    равен `0000`, телефон лида в `destination_number`; без нажатия — телефон лида
+    в `caller_id_number`, `destination_number` пуст. Телефон — по последним 10
+    цифрам, `start_stamp` не раньше `since` минус минута. Тем же шлюзом идут
+    звонки автозвонка (`caller_id_number=100`) и входящие от лида — они не наши.
+    Цифра — первое событие `dtmf` по `timestamp`.
     """
     trunk10 = _last10_digits(trunk)
     since_ts = since.timestamp() - OWN_RECORD_SLACK_SEC
@@ -167,12 +173,17 @@ def digit_from_history(records: Iterable[Mapping[str, Any]], *, phone10: str,
     for record in records:
         if not isinstance(record, Mapping):
             continue
+        if str(record.get("accountcode") or "").strip() != ROBOT_ACCOUNTCODE:
+            continue
         gateway = "".join(ch for ch in str(record.get("gateway") or "") if ch.isdigit())
         if not trunk10 or not gateway.endswith(trunk10):
             continue
-        phones = (_last10_digits(str(record.get("destination_number") or "")),
-                  _last10_digits(str(record.get("caller_id_number") or "")))
-        if phone10 not in phones:
+        caller = str(record.get("caller_id_number") or "").strip()
+        destination = str(record.get("destination_number") or "").strip()
+        pressed_form = (caller == ROBOT_CALLER_PRESSED
+                        and _last10_digits(destination) == phone10)
+        silent_form = not destination and _last10_digits(caller) == phone10
+        if not (pressed_form or silent_form):
             continue
         stamp = _as_stamp(record.get("start_stamp"))
         if stamp is None or stamp < since_ts:
