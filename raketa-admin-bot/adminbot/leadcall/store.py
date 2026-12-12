@@ -294,6 +294,31 @@ class PgLeadcallStore:
                 "UPDATE adminbot.leadcall_calls SET status = 'failed', last_error = $2, "
                 "updated_at = now() WHERE id = $1", call_id, error)
 
+    async def failed_in_a_row(self, day_id: int, count: int) -> bool:
+        """Последние `count` начатых звонков заказа — все `failed` (звонок не создан).
+
+        `failed` у строки звонка бывает только от сбоя создания автоинформатора.
+        """
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT status FROM adminbot.leadcall_calls "
+                "WHERE day_id = $1 AND started_at IS NOT NULL "
+                "ORDER BY started_at DESC, id DESC LIMIT $2", day_id, count)
+        return len(rows) == count and all(row["status"] == "failed" for row in rows)
+
+    async def stop_day(self, day_id: int) -> int:
+        """Стоп заказа: его `planned` → `not_reached`. Возвращает, сколько номеров вернулось."""
+        async with self.pool.acquire() as conn:
+            done = await conn.execute(
+                "UPDATE adminbot.leadcall_calls SET status = 'not_reached', updated_at = now() "
+                "WHERE day_id = $1 AND status = 'planned'", day_id)
+        return int(done.split()[-1])
+
+    async def day_label(self, day_id: int) -> str:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT label FROM adminbot.leadcall_days WHERE id = $1", day_id)
+
     async def expire_planned(self, created_before: Optional[datetime]) -> int:
         """`planned` → `not_reached`: заказов дня старше `created_before`, None — все."""
         async with self.pool.acquire() as conn:

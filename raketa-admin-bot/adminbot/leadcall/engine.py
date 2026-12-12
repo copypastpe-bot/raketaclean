@@ -4,7 +4,9 @@
 За проход: разобрать новые заказы дня, погасить номера, до которых день не дошёл,
 довести идущий звонок — а если идущего нет, начать следующий. Звонок один
 за раз: автоинформатор на один номер, не чаще одного в `leadcall_gap_sec`,
-с 10:00 до 18:00 МСК и только когда автозвонок никому не звонит.
+с 10:00 до 17:58 МСК (Р-22 (2)) и только когда автозвонок никому не звонит.
+АТС три раза подряд не создала звонок по заказу — заказ останавливается,
+владельцу сообщение (Р-22 (1)).
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -16,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import traceback
 from datetime import datetime, time, timedelta, timezone
 from typing import Any, Callable, Optional
 
@@ -26,17 +29,22 @@ from adminbot.leadcall.days import process_new_days
 from adminbot.leadcall.informer import (
     OUTCOME_NO_ANSWER, OUTCOME_UNKNOWN, STATUS_FINISH, digit_from_history, outcome_for)
 from adminbot.leadcall.store import LeadcallCall
-from adminbot.phone import mask
+from adminbot.phone import mask, mask_in_text
 
 log = logging.getLogger("adminbot.leadcall")
 
 CALL_FROM = time(10, 0)               # МСК: звонки робота — с 10:00
+CALL_LAST_START = time(17, 58)        # МСК: новый звонок — раньше 17:58 (Р-22 (2))
 CALL_UNTIL = time(18, 0)              # МСК: до 18:00; дальше planned → not_reached
 DIALING_TIMEOUT = timedelta(minutes=15)   # от started_at: нет FINISH — итог unknown
 HISTORY_TIMEOUT = timedelta(minutes=10)   # от finished_at: нет записи — итог unknown
 HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at минус минута
 
 ERROR_NOT_CREATED = "звонок не создан"
+STOP_AFTER_FAILURES = 3               # столько сбоев создания подряд — стоп заказа
+
+# Вид сообщения владельцу (см. tg/outbox.py): заказ дня остановлен сбоями АТС.
+MAIL_LEADCALL_DAY_STOPPED = "leadcall_day_stopped"
 
 # АТС не ответила на создание (таймаут, обрыв, 5xx — `call_api` бросает
 # ClientResponseError): автоинформатор мог появиться. Ответила ошибкой
@@ -49,8 +57,19 @@ def informer_name(call_id: int) -> str:
     return f"Автообзвон {call_id}"
 
 
+def day_stopped_text(label: str, error: str, left: int) -> str:
+    """Сообщение владельцу о стопе заказа: метка, последняя ошибка, сколько номеров вернулось."""
+    return (f"⛔ Автообзвон «{label}» остановлен: АТС три раза подряд не создала звонок. "
+            f"Ошибка: {mask_in_text(error)}. "
+            f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _trace(exc: BaseException) -> str:
+    return mask_in_text("".join(traceback.format_exception(exc)))
 
 
 class LeadcallEngine:
@@ -104,24 +123,25 @@ class LeadcallEngine:
             # Упали между намерением и ответом АТС: звонок мог уйти — ищем по имени.
             try:
                 informer_id = await self.informer.find_by_name(informer_name(call.id))
-            except Exception:                          # noqa: BLE001 — АТС недоступна
+            except Exception as exc:                   # noqa: BLE001 — АТС недоступна
                 if not overdue:
                     raise
-                log.exception("Автообзвон: звонок №%s — автоинформатор не найти", call.id)
+                log.error("Автообзвон: звонок №%s — автоинформатор не найти\n%s", call.id,
+                          _trace(exc))
                 informer_id = None
             if informer_id is None:
-                await self.store.fail_call(call.id, ERROR_NOT_CREATED)
                 log.warning("Автообзвон: звонок №%s на %s — %s", call.id,
                             mask(call.phone10), ERROR_NOT_CREATED)
+                await self._fail_create(call, ERROR_NOT_CREATED)
                 return
             await self.store.set_informer(call.id, informer_id)
             log.info("Автообзвон: звонок №%s — автоинформатор найден по имени", call.id)
 
         try:
             state = await self.informer.get(informer_id)
-        except Exception:                              # noqa: BLE001 — решает таймаут
-            log.exception("Автообзвон: звонок №%s — состояние автоинформатора не прочитать",
-                          call.id)
+        except Exception as exc:                       # noqa: BLE001 — решает таймаут
+            log.error("Автообзвон: звонок №%s — состояние автоинформатора не прочитать\n%s",
+                      call.id, _trace(exc))
             state = None
         if state is not None and state.finished and (
                 state.status == STATUS_FINISH or state.awaiting == 0):
@@ -140,8 +160,9 @@ class LeadcallEngine:
         try:
             records = await self.informer.history(since=call.started_at - HISTORY_SLACK,
                                                   until=now)
-        except Exception:                              # noqa: BLE001 — решает таймаут
-            log.exception("Автообзвон: звонок №%s — история АТС не прочитана", call.id)
+        except Exception as exc:                       # noqa: BLE001 — решает таймаут
+            log.error("Автообзвон: звонок №%s — история АТС не прочитана\n%s", call.id,
+                      _trace(exc))
             records = None
         if records is not None:
             found, digit = digit_from_history(records, phone10=call.phone10,
@@ -164,8 +185,25 @@ class LeadcallEngine:
             return
         try:
             await self.informer.delete(informer_id)
-        except Exception:                              # noqa: BLE001 — итог не трогаем
-            log.exception("Автообзвон: звонок №%s — автоинформатор не удалён", call.id)
+        except Exception as exc:                       # noqa: BLE001 — итог не трогаем
+            log.error("Автообзвон: звонок №%s — автоинформатор не удалён\n%s", call.id,
+                      _trace(exc))
+
+    async def _fail_create(self, call: LeadcallCall, error: str) -> None:
+        """Звонок не создан: строка `failed`; третий такой подряд в заказе — стоп заказа.
+
+        Счёт — из базы (переживает перезапуск): последние начатые строки заказа.
+        Оставшиеся `planned` заказа → `not_reached`, номера доступны будущим заказам.
+        """
+        await self.store.fail_call(call.id, error)
+        if not await self.store.failed_in_a_row(call.day_id, STOP_AFTER_FAILURES):
+            return
+        left = await self.store.stop_day(call.day_id)
+        label = await self.store.day_label(call.day_id)
+        log.error("Автообзвон: заказ дня №%s остановлен — АТС %s раза подряд не создала "
+                  "звонок, номеров вернулось %s", call.day_id, STOP_AFTER_FAILURES, left)
+        await self.mail.send(day_stopped_text(label, error, left),
+                             kind=MAIL_LEADCALL_DAY_STOPPED, ref=call.day_id)
 
     # --- новый звонок ---
 
@@ -173,7 +211,7 @@ class LeadcallEngine:
         settings = self.settings
         if not settings.leadcall_enabled or settings.leadcall_dry_run:
             return
-        if not (CALL_FROM <= msk.time() < CALL_UNTIL):
+        if not (CALL_FROM <= msk.time() < CALL_LAST_START):
             return
         last = await self.store.last_started_at()
         if last is not None and (now - last).total_seconds() < settings.leadcall_gap_sec:
@@ -200,8 +238,9 @@ class LeadcallEngine:
                         exc_info=True)
             return
         except Exception as exc:                       # noqa: BLE001 — на номер больше не звоним
-            log.exception("Автообзвон: звонок №%s на %s не создан", call.id, mask(call.phone10))
-            await self.store.fail_call(call.id, f"{type(exc).__name__}: {exc}")
+            log.error("Автообзвон: звонок №%s на %s не создан\n%s", call.id,
+                      mask(call.phone10), _trace(exc))
+            await self._fail_create(call, mask_in_text(f"{type(exc).__name__}: {exc}"))
             return
         await self.store.set_informer(call.id, informer_id)
         log.info("Автообзвон: звонок №%s на %s — автоинформатор создан", call.id,

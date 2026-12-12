@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import logging
 import os
 import random
 from datetime import datetime
@@ -190,6 +191,22 @@ async def test_no_call_before_10_and_from_18(pool):
     assert (await _row(pool, second))["status"] == "not_reached"
 
 
+async def test_no_new_call_from_17_58(pool):
+    """Р-22 (2): АТС набирает через минуту, позже 17:58 звонок ушёл бы после 18:00."""
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(17, 58))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    assert fake.created == []
+    assert (await _row(pool, first))["status"] == "planned"   # гаснет только в 18:00
+
+    clock.at = msk(17, 57, 59)
+    await engine.tick()
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+
+
 async def test_waits_while_autocall_calling(pool):
     day = await _day(pool, created_at=msk(8))
     await _call(pool, day, P1)
@@ -361,6 +378,108 @@ async def test_create_timeout_keeps_dialing_and_finds_by_name(pool, no_answer):
     row = await _row(pool, first)
     assert (row["status"], row["outcome"]) == ("done", "no_answer")
     assert fake.created == [] and fake.deleted == ["inf-late"]
+
+
+# --- сбои создания: стоп дня (Р-22 (1)) и маска ---
+
+LABEL = "Автообзвон — 1 — лиды"
+P3, P4, P5 = "9990000003", "9990000004", "9990000005"
+
+
+async def test_three_create_failures_stop_day(pool):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    fake.create_error = PbxError("auto-informers: bad audio")
+    await engine.tick()                        # сбой 1: АТС ответила ошибкой
+
+    fake.create_error = asyncio.TimeoutError()
+    clock.at = msk(11, 4, 30)
+    await engine.tick()                        # АТС не ответила — ищем по имени
+    clock.at = msk(11, 5)
+    await engine.tick()                        # сбой 2: по имени не нашёлся — «звонок не создан»
+    assert (await _row(pool, ids[1]))["last_error"] == "звонок не создан"
+    assert engine.mail.sent == []
+
+    fake.create_error = PbxError("auto-informers: bad audio")
+    clock.at = msk(11, 9)
+    await engine.tick()                        # сбой 3 подряд — стоп дня
+
+    assert [(await _row(pool, i))["status"] for i in ids] == [
+        "failed", "failed", "failed", "not_reached", "not_reached"]
+    assert engine.mail.sent == [(
+        f"⛔ Автообзвон «{LABEL}» остановлен: АТС три раза подряд не создала звонок. "
+        "Ошибка: PbxError: auto-informers: bad audio. "
+        "Оставшиеся номера (2) вернутся в следующие заказы.",
+        "leadcall_day_stopped", day)]
+
+    fake.create_error = None
+    clock.at = msk(11, 13, 30)
+    await engine.tick()
+    assert fake.created == [] and len(engine.mail.sent) == 1
+
+
+async def test_success_between_failures_resets(pool):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+    error = PbxError("auto-informers: bad audio")
+
+    fake.create_error = error
+    await engine.tick()                        # сбой
+    fake.create_error = None
+    clock.at = msk(11, 4, 30)
+    await engine.tick()                        # успех: звонок создан
+    fake.finish("inf-1", success=False)
+    clock.at = msk(11, 5)
+    await engine.tick()
+    fake.create_error = error
+    clock.at = msk(11, 9)
+    await engine.tick()                        # сбой
+    clock.at = msk(11, 13, 30)
+    await engine.tick()                        # сбой
+
+    assert [(await _row(pool, i))["status"] for i in ids] == [
+        "failed", "done", "failed", "failed", "planned"]
+    assert engine.mail.sent == []
+
+
+async def test_failures_of_other_day_not_counted(pool):
+    old = await _day(pool, created_at=msk(8, day=13))
+    await _call(pool, old, P1, status="failed", started_at=msk(17, 0, day=13))
+    await _call(pool, old, P2, status="failed", started_at=msk(17, 5, day=13))
+    today = await _day(pool, created_at=msk(8))
+    first = await _call(pool, today, P3)
+    second = await _call(pool, today, P4)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.create_error = PbxError("auto-informers: bad audio")
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    assert (await _row(pool, first))["status"] == "failed"
+    assert (await _row(pool, second))["status"] == "planned"
+    assert engine.mail.sent == []
+
+
+async def test_create_failure_error_masked_in_log_and_db(pool, caplog):
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.create_error = PbxError("auto-informers: номер 79990000001 не принят")
+    engine = _engine(pool, fake, clock)
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+
+    await engine.tick()
+
+    row = await _row(pool, first)
+    assert row["status"] == "failed"
+    assert row["last_error"] == "PbxError: auto-informers: номер …0001 не принят"
+    assert "не создан" in caplog.text and "…0001" in caplog.text
+    assert "9990000001" not in caplog.text
 
 
 # --- конец дня ---
