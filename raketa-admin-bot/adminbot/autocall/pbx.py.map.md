@@ -1,14 +1,15 @@
 # Карта функций: adminbot/autocall/pbx.py
 
 Заведена 2026-10-23 (задача 3 ТЗ `docs/plans/2026-10-23-autocall-manager-button.md`:
-проверка истории АТС перед повтором довела файл до 584 строк). Обновлена 2026-12-02 (Р-10: докстрина `call_outcome`, +1 строка). Номера — по факту
+проверка истории АТС перед повтором довела файл до 584 строк). Обновлена 2026-12-02 (Р-10: докстрина `call_outcome`, +1 строка). Обновлена 2026-12-12 (задача 2 ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`: `OnlinePbx.call_api`, `PbxError.error_code`; номера пересчитаны). Номера — по факту
 `grep -nE '^(async )?def |^class |^    (async )?def '`.
 
-Строк в файле: 585.
+Строк в файле: 631.
 
 Телефония автозвонка: протокол `Pbx` (что движку нужно от АТС), фейк `MemoryPbx` для
 тестов и репетиции, боевой клиент `OnlinePbx` (api2.onlinepbx.ru: `auth.json`,
-`call/now.json`, `mongo_history/search.json`) и чистые функции разбора истории звонков —
+`call/now.json`, `mongo_history/search.json`; с ТЗ 2026-12-12 — общий `call_api` для
+автообзвона лидов) и чистые функции разбора истории звонков —
 без сети, тестируются напрямую (`tests/test_autocall_pbx.py`).
 
 | Строка | Функция | Назначение |
@@ -24,27 +25,28 @@
 | 96 | `MemoryPbx.set_outcome` | задать исход звонка (можно после `call_now`) |
 | 100 | `MemoryPbx.contact_since` | запомнить запрос, вернуть заданный ответ |
 | 107 | `MemoryPbx.set_contact` | задать ответ проверки истории: когда был звонок с клиентом |
-| 112 | `PbxError` | протокольная ошибка АТС (`status: "0"`); наследник `OSError` — для движка это транзиентный сбой |
-| 132 | `OnlinePbx` | боевой клиент АТС; факты API — в докстрине |
-| 155 | `OnlinePbx.__init__` | адрес, ключ, сессия, таймаут |
-| 179 | `OnlinePbx._ensure_session` | одна сессия aiohttp на экземпляр |
-| 185 | `OnlinePbx.close` | закрыть сессию, если создавали сами |
-| 189 | `OnlinePbx.__aenter__` | контекстный менеджер: открыть сессию |
-| 193 | `OnlinePbx.__aexit__` | контекстный менеджер: закрыть |
-| 198 | `OnlinePbx._auth` | обменять ключ API на пару `key_id:key` |
-| 222 | `OnlinePbx._request` | POST с заголовком аутентификации; протухший ключ — один повтор; ошибка в теле → `PbxError` |
-| 262 | `OnlinePbx.call_now` | команда звонка; таймаут или нет id — синтетический `search:{телефон}:{время}` |
-| 319 | `OnlinePbx.call_outcome` | исход попытки по истории в окне [called_at−60 с; +900 с] |
-| 350 | `OnlinePbx.contact_since` | история в окне [прошлая попытка; сейчас] → `contact_from_history`; ошибки не глотает |
-| 378 | `parse_search_id` | разобрать синтетический id → (телефон, время) |
-| 394 | `outcome_from_history` | исход попытки по записям истории (по uuid или хвосту телефона) |
-| 453 | `OWN_ATTEMPT_WINDOW_SEC` | 60 с: запись робота не дальше этого от времени попытки — своя |
-| 456 | `contact_from_history` | самый ранний звонок с клиентом (caller или destination по 10 цифрам), кроме своей записи робота (destination — клиент, caller — телефон менеджера, ±60 с); раньше `since` и без `start_stamp` — пропуск |
-| 510 | `_as_stamp` | `start_stamp` строкой или числом → unix-время; не разобрать — None |
-| 521 | `_client_was_dialled` | есть ли в событиях перевод на телефон клиента |
-| 542 | `_is_true` | `contacted` булевым или строкой |
-| 549 | `_matches_phone` | хвост `destination_number` совпадает с телефоном клиента |
-| 556 | `_last10_digits` | последние 10 цифр строки |
-| 561 | `_extract_call_id` | id попытки из ответа `call/now.json` |
-| 574 | `_as_int` | число или 0 |
-| 581 | `_is_auth_expired` | протухший ключ: `isNotAuth` или `WRONG_AUTH_DATA` |
+| 112 | `PbxError` | протокольная ошибка АТС (`status: "0"`); наследник `OSError` — для движка это транзиентный сбой; `error_code` — `errorCode` ответа (`call_api`) |
+| 135 | `OnlinePbx` | боевой клиент АТС; факты API — в докстрине |
+| 159 | `OnlinePbx.__init__` | адрес, ключ, сессия, таймаут |
+| 183 | `OnlinePbx._ensure_session` | одна сессия aiohttp на экземпляр |
+| 189 | `OnlinePbx.close` | закрыть сессию, если создавали сами |
+| 193 | `OnlinePbx.__aenter__` | контекстный менеджер: открыть сессию |
+| 197 | `OnlinePbx.__aexit__` | контекстный менеджер: закрыть |
+| 202 | `OnlinePbx._auth` | обменять ключ API на пару `key_id:key` |
+| 226 | `OnlinePbx._request` | POST с заголовком аутентификации; протухший ключ — один повтор; ошибка в теле → `PbxError` |
+| 264 | `OnlinePbx.call_api` | любой метод API (GET/POST/DELETE, форма или FormData, параметры) — ключ, повтор при протухшем ключе и разбор ошибки как в `_request`, `errorCode` → `PbxError.error_code` (автообзвон лидов, ТЗ 2026-12-12) |
+| 308 | `OnlinePbx.call_now` | команда звонка; таймаут или нет id — синтетический `search:{телефон}:{время}` |
+| 365 | `OnlinePbx.call_outcome` | исход попытки по истории в окне [called_at−60 с; +900 с] |
+| 396 | `OnlinePbx.contact_since` | история в окне [прошлая попытка; сейчас] → `contact_from_history`; ошибки не глотает |
+| 424 | `parse_search_id` | разобрать синтетический id → (телефон, время) |
+| 440 | `outcome_from_history` | исход попытки по записям истории (по uuid или хвосту телефона) |
+| 499 | `OWN_ATTEMPT_WINDOW_SEC` | 60 с: запись робота не дальше этого от времени попытки — своя |
+| 502 | `contact_from_history` | самый ранний звонок с клиентом (caller или destination по 10 цифрам), кроме своей записи робота (destination — клиент, caller — телефон менеджера, ±60 с); раньше `since` и без `start_stamp` — пропуск |
+| 556 | `_as_stamp` | `start_stamp` строкой или числом → unix-время; не разобрать — None |
+| 567 | `_client_was_dialled` | есть ли в событиях перевод на телефон клиента |
+| 588 | `_is_true` | `contacted` булевым или строкой |
+| 595 | `_matches_phone` | хвост `destination_number` совпадает с телефоном клиента |
+| 602 | `_last10_digits` | последние 10 цифр строки |
+| 607 | `_extract_call_id` | id попытки из ответа `call/now.json` |
+| 620 | `_as_int` | число или 0 |
+| 627 | `_is_auth_expired` | протухший ключ: `isNotAuth` или `WRONG_AUTH_DATA` |

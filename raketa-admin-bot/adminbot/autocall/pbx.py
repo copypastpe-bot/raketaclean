@@ -120,9 +120,12 @@ class PbxError(RuntimeError, OSError):
     отдельной правки списка транзиентных ошибок в engine.py.
     """
 
-    def __init__(self, comment: str) -> None:
+    def __init__(self, comment: str, *, error_code: Optional[str] = None) -> None:
         super().__init__(comment)
         self.comment = comment
+        # `errorCode` из ответа АТС, если был (`call_api`): по нему отличают
+        # «нет ни одного автоинформатора» от настоящей ошибки.
+        self.error_code = error_code
 
 
 #: Префикс синтетического id звонка, когда call/now.json не вернул свой.
@@ -144,8 +147,9 @@ class OnlinePbx:
       раз и повторяет исходный запрос РОВНО один раз.
     - Ответы АТС ВСЕГДА приходят с HTTP 200: ошибка всегда в теле
       (`status: "0"` + `comment`), а не в коде ответа.
-    - Используются только три пути: `auth.json`, `call/now.json`,
-      `mongo_history/search.json`. Никаких user/get.json и прочего.
+    - Автозвонок использует только три пути: `auth.json`, `call/now.json`,
+      `mongo_history/search.json`. Автообзвон лидов (ТЗ 2026-12-12) ходит
+      в автоинформаторы и транки через общий `call_api`.
 
     Стиль жизненного цикла (`_ensure_session`/`close`/`__aenter__`) — как у
     AmoClient (adminbot/amo/client.py): один aiohttp.ClientSession на
@@ -254,6 +258,48 @@ class OnlinePbx:
                 await self._auth()
                 continue
             raise PbxError(f"{path}: {comment}")
+
+        raise PbxError(f"{path}: АТС снова отказала после переаутентификации")
+
+    async def call_api(
+        self, method: str, path: str, *,
+        form: aiohttp.FormData | Mapping[str, str] | None = None,
+        params: Optional[Mapping[str, str]] = None,
+    ) -> dict:
+        """Любой метод API АТС (автообзвон лидов, ТЗ 2026-12-12): GET, POST, DELETE.
+
+        Ключ, один повтор при протухшем ключе и разбор ошибки — как в `_request`;
+        вдобавок в PbxError кладётся `errorCode` ответа. Форма уходит как есть:
+        FormData с файлом — multipart, словарь — обычная форма. FormData aiohttp
+        3.12 с файлом-байтами отправляется повторно целиком — на этом держится
+        повтор после протухшего ключа (`tests/test_leadcall_informer.py`).
+        """
+        session = await self._ensure_session()
+        if self._key_id is None or self._key is None:
+            await self._auth()
+
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        for attempt in (1, 2):
+            headers = {"x-pbx-authentication": f"{self._key_id}:{self._key}"}
+            data = dict(form) if isinstance(form, Mapping) else form
+            async with session.request(
+                method, url, data=data, params=params, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=self.timeout_sec),
+            ) as resp:
+                payload = await resp.json(content_type=None)
+
+            if not isinstance(payload, dict):
+                raise PbxError(f"{path}: неожиданный ответ АТС (не объект)")
+            if str(payload.get("status")) == "1":
+                return payload
+
+            comment = str(payload.get("comment") or "АТС ответила ошибкой без пояснения")
+            if attempt == 1 and _is_auth_expired(payload):
+                log.warning("АТС: ключ доступа протух (%s) — переаутентификация", comment)
+                await self._auth()
+                continue
+            raise PbxError(f"{path}: {comment}",
+                           error_code=str(payload.get("errorCode") or "") or None)
 
         raise PbxError(f"{path}: АТС снова отказала после переаутентификации")
 
