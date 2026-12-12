@@ -43,7 +43,8 @@ class DayStats:
     no_answer: int       # Линия не ответила
     unknown: int         # Итог неизвестен
     not_created: int     # АТС не создала звонок: строки `failed` (Р-24 (3))
-    not_reached: int     # Не успели до 18:00
+    not_reached: int     # Не успели до 18:00: `not_reached` неостановленных заказов
+    stopped: int         # Обзвон остановлен: `not_reached` заказов `stopped` (Р-26 (1))
     deals_queued: int    # Сделок ждут утра: deal_status='queued'
 
 
@@ -55,7 +56,8 @@ SELECT count(*) FILTER (WHERE c.started_at IS NOT NULL AND c.status <> 'failed')
        count(*) FILTER (WHERE c.outcome = 'no_answer') AS no_answer,
        count(*) FILTER (WHERE c.outcome = 'unknown') AS unknown,
        count(*) FILTER (WHERE c.status = 'failed') AS not_created,
-       count(*) FILTER (WHERE c.status = 'not_reached') AS not_reached,
+       count(*) FILTER (WHERE c.status = 'not_reached' AND d.status <> 'stopped') AS not_reached,
+       count(*) FILTER (WHERE c.status = 'not_reached' AND d.status = 'stopped') AS stopped,
        count(*) FILTER (WHERE c.deal_status = 'queued') AS deals_queued,
        coalesce(array_agg(c.id), '{}'::bigint[]) AS call_ids
 FROM adminbot.leadcall_calls c
@@ -95,7 +97,7 @@ async def day_stats(own_pool: Any, bot_pool: Any, day: date) -> DayStats:
                     pressed_1=row["pressed_1"], bonuses=bonuses, pressed_2=row["pressed_2"],
                     no_answer=row["no_answer"], unknown=row["unknown"],
                     not_created=row["not_created"], not_reached=row["not_reached"],
-                    deals_queued=row["deals_queued"])
+                    stopped=row["stopped"], deals_queued=row["deals_queued"])
 
 
 def day_text(day: date, labels: list[str], s: DayStats) -> str:
@@ -110,6 +112,7 @@ def day_text(day: date, labels: list[str], s: DayStats) -> str:
         f"Итог неизвестен: {s.unknown}",
         f"АТС не создала звонок: {s.not_created}",
         f"Не успели до 18:00: {s.not_reached}",
+        f"Обзвон остановлен, номера вернулись в список: {s.stopped}",
         f"Сделок ждут утра: {s.deals_queued}",
     ))
 

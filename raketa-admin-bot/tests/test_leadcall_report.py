@@ -123,7 +123,7 @@ async def test_day_text_exact(pool):
 
     # 00:30 МСК 14.12 — это ещё 13.12 по UTC, но день — 14.12.
     d1 = await _day(pool, msk(0, 30), L1)
-    d2 = await _day(pool, msk(12), L2)
+    d2 = await _day(pool, msk(12), L2, status="stopped")  # Р-26 (1): остановлен по Р-22/Р-24
     await _day(pool, msk(13), L1, status="rehearsed")     # та же метка — в заголовке один раз
 
     p1 = await _calls(pool, d1, 2, outcome="pressed_1", deal_status="queued")
@@ -146,6 +146,8 @@ async def test_day_text_exact(pool):
     assert labels == [L1, L2]
     # Р-24 (3): строка `failed` (АТС не создала звонок) — не в «Набрали», а отдельно.
     assert (stats.dialed, stats.not_created) == (13, 1)
+    # Р-26 (1): not_reached остановленного заказа — своя строка, «не успели» — только обычного.
+    assert (stats.not_reached, stats.stopped) == (4, 2)
     assert day_text(DAY, labels, stats) == (
         "📞 Автообзвон за 14.12 — «Автообзвон — 1 — лиды, Автообзвон — 2 — лиды»\n"
         "Набрали: 13\n"
@@ -155,7 +157,8 @@ async def test_day_text_exact(pool):
         "Линия не ответила: 5\n"
         "Итог неизвестен: 0\n"
         "АТС не создала звонок: 1\n"
-        "Не успели до 18:00: 6\n"
+        "Не успели до 18:00: 4\n"
+        "Обзвон остановлен, номера вернулись в список: 2\n"
         "Сделок ждут утра: 2"
     )
 

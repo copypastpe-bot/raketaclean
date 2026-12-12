@@ -320,11 +320,18 @@ class PgLeadcallStore:
         return len(rows) == count and all(row["outcome"] == "unknown" for row in rows)
 
     async def stop_day(self, day_id: int) -> int:
-        """Стоп заказа: его `planned` → `not_reached`. Возвращает, сколько номеров вернулось."""
+        """Стоп заказа: его `planned` → `not_reached`, заказ → `stopped` — одной транзакцией.
+
+        По `stopped` итог дня показывает номера заказа отдельной строкой (Р-26 (1)).
+        Возвращает, сколько номеров вернулось.
+        """
         async with self.pool.acquire() as conn:
-            done = await conn.execute(
-                "UPDATE adminbot.leadcall_calls SET status = 'not_reached', updated_at = now() "
-                "WHERE day_id = $1 AND status = 'planned'", day_id)
+            async with conn.transaction():
+                done = await conn.execute(
+                    "UPDATE adminbot.leadcall_calls SET status = 'not_reached', "
+                    "updated_at = now() WHERE day_id = $1 AND status = 'planned'", day_id)
+                await conn.execute(
+                    "UPDATE adminbot.leadcall_days SET status = 'stopped' WHERE id = $1", day_id)
         return int(done.split()[-1])
 
     async def day_label(self, day_id: int) -> str:

@@ -15,8 +15,9 @@
 --             phones (ровно номера из `phones`, 10 цифр);
 --   count   — сколько номеров (для phones не нужен — берётся весь список);
 --   label   — метка кампании, она же название сделки («Автообзвон — 1 — лиды»);
---   status  — new → planned (строки звонков записаны) | rehearsed (репетиция,
---             строк нет) | failed (разбор не удался, текст в last_error).
+--   status  — new → planned (строки звонков записаны) → stopped (заказ остановлен
+--             сбоями АТС, Р-22/Р-24: его planned вернулись в список) | rehearsed
+--             (репетиция, строк нет) | failed (разбор не удался, текст в last_error).
 CREATE TABLE IF NOT EXISTS adminbot.leadcall_days (
     id             bigserial PRIMARY KEY,
     created_at     timestamptz NOT NULL DEFAULT now(),
@@ -25,7 +26,7 @@ CREATE TABLE IF NOT EXISTS adminbot.leadcall_days (
     label          text NOT NULL,
     phones         text[],
     status         text NOT NULL DEFAULT 'new'
-                   CHECK (status IN ('new', 'planned', 'rehearsed', 'failed')),
+                   CHECK (status IN ('new', 'planned', 'rehearsed', 'failed', 'stopped')),
     planned_count  int,
     last_error     text,
     processed_at   timestamptz

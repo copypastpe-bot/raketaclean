@@ -74,6 +74,12 @@ async def _row(pool, call_id):
             "deal_status, last_error FROM adminbot.leadcall_calls WHERE id = $1", call_id)
 
 
+async def _day_status(pool, day_id):
+    async with pool.acquire() as conn:
+        return await conn.fetchval("SELECT status FROM adminbot.leadcall_days WHERE id = $1",
+                                   day_id)
+
+
 async def _call_ids(pool):
     async with pool.acquire() as conn:
         return [row["id"] for row in await conn.fetch(
@@ -112,9 +118,14 @@ class FakeInformer:
         self.delete_error = None
         self.find_error = None
         self.history_error = None
+        self.gateway_error = None
+        self.gateway_asked = 0
 
     async def gateway_for(self, number):
         assert number == TRUNK
+        self.gateway_asked += 1
+        if self.gateway_error is not None:
+            raise self.gateway_error
         return "gw-hash"
 
     async def create(self, *, name, phone11, audio_path, gateway, hours="(10:00-18:00)"):
@@ -509,6 +520,7 @@ async def test_three_create_failures_stop_day(pool):
         "Ошибка: PbxError: auto-informers: bad audio. "
         "Оставшиеся номера (2) вернутся в следующие заказы.",
         "leadcall_day_stopped", day)]
+    assert await _day_status(pool, day) == "stopped"          # Р-26 (1): строка в итоге дня
 
     fake.create_error = None
     clock.at = msk(11, 13, 30)
@@ -540,6 +552,7 @@ async def test_success_between_failures_resets(pool):
     assert [(await _row(pool, i))["status"] for i in ids] == [
         "failed", "done", "failed", "failed", "planned"]
     assert engine.mail.sent == []
+    assert await _day_status(pool, day) == "planned"
 
 
 async def test_failures_of_other_day_not_counted(pool):
@@ -592,6 +605,70 @@ async def test_no_answer_trace_masked_in_log(pool, caplog):
     assert (await _row(pool, first))["status"] == "dialing"
 
 
+# --- шлюз АТС не получен: стоп заказа без сжигания номеров (Р-22: «сломан ключ») ---
+
+async def test_three_gateway_failures_stop_day_no_burn(pool, caplog):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.gateway_error = PbxError("trunks/get.json: транк 79040437523 не найден")
+    engine = _engine(pool, fake, clock)
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+
+    await engine.tick()                        # сбой 1: номер не тронут
+    clock.at = msk(11, 0, 30)
+    await engine.tick()                        # сбой 2
+    assert [(await _row(pool, i))["status"] for i in ids] == ["planned"] * 3
+    assert engine.mail.sent == []
+    clock.at = msk(11, 1)
+    await engine.tick()                        # сбой 3 подряд — стоп заказа
+
+    rows = [await _row(pool, i) for i in ids]
+    assert [row["status"] for row in rows] == ["not_reached"] * 3
+    assert all(row["started_at"] is None for row in rows)
+    assert fake.gateway_asked == 3 and fake.created == []
+    assert engine.mail.sent == [(
+        f"⛔ Автообзвон «{LABEL}» остановлен: АТС не даёт создать звонок "
+        "(ключ или номер обзвона). Ошибка: PbxError: trunks/get.json: транк …7523 не найден. "
+        "Оставшиеся номера (3) вернутся в следующие заказы.",
+        "leadcall_day_stopped_gateway", day)]
+    assert await _day_status(pool, day) == "stopped"
+    assert "9040437523" not in caplog.text
+
+    fake.gateway_error = None
+    clock.at = msk(11, 1, 30)
+    await engine.tick()
+    assert fake.created == [] and len(engine.mail.sent) == 1
+
+
+async def test_gateway_success_resets(pool):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+    error = PbxError("trunks/get.json: сбой")
+
+    fake.gateway_error = error
+    await engine.tick()                        # сбой 1
+    clock.at = msk(11, 0, 30)
+    await engine.tick()                        # сбой 2
+    fake.gateway_error = None
+    clock.at = msk(11, 1)
+    await engine.tick()                        # успех: звонок создан, счёт с нуля
+    fake.finish("inf-1", success=False)
+    clock.at = msk(11, 1, 30)
+    await engine.tick()                        # итог звонка
+    fake.gateway_error = error
+    clock.at = msk(11, 6)
+    await engine.tick()                        # сбой 1
+    clock.at = msk(11, 6, 30)
+    await engine.tick()                        # сбой 2
+
+    assert [(await _row(pool, i))["status"] for i in ids] == ["done", "planned", "planned"]
+    assert engine.mail.sent == []
+    assert await _day_status(pool, day) == "planned"
+
+
 # --- три «неизвестно» подряд: стоп дня (Р-24 (2)) ---
 
 async def test_three_unknown_stop_day(pool):
@@ -622,6 +699,7 @@ async def test_three_unknown_stop_day(pool):
         f"⛔ Автообзвон «{LABEL}» остановлен: АТС три звонка подряд не довела до итога. "
         "Оставшиеся номера (2) вернутся в следующие заказы.",
         "leadcall_day_stopped_unknown", day)]
+    assert await _day_status(pool, day) == "stopped"          # Р-26 (1): строка в итоге дня
 
     clock.at = msk(11, 46)
     await engine.tick()

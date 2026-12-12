@@ -6,9 +6,11 @@
 за раз: автоинформатор на один номер, не чаще одного в `leadcall_gap_sec`,
 с 10:00 до 17:58 МСК (Р-22 (2)) и только когда автозвонок никому не звонит.
 АТС три раза подряд не создала звонок по заказу — заказ останавливается,
-владельцу сообщение (Р-22 (1)). Звонок создан, а FINISH нет 15 минут — перед
-«неизвестно» робот один раз смотрит историю АТС (Р-24 (1)); три «неизвестно»
-подряд в заказе — стоп заказа, как при сбоях создания (Р-24 (2)).
+владельцу сообщение (Р-22 (1)); так же — три сбоя подряд при получении шлюза
+(сломан ключ, нет номера обзвона), номер при этом не тратится. Звонок создан,
+а FINISH нет 15 минут — перед «неизвестно» робот один раз смотрит историю АТС
+(Р-24 (1)); три «неизвестно» подряд в заказе — стоп заказа, как при сбоях
+создания (Р-24 (2)).
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -43,13 +45,15 @@ HISTORY_TIMEOUT = timedelta(minutes=10)   # от finished_at: нет запис�
 HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at минус минута
 
 ERROR_NOT_CREATED = "звонок не создан"
-STOP_AFTER_FAILURES = 3               # столько сбоев создания подряд — стоп заказа
+STOP_AFTER_FAILURES = 3               # столько сбоев создания (или шлюза) подряд — стоп заказа
 STOP_AFTER_UNKNOWN = 3                # столько «итог неизвестен» подряд — стоп заказа
 
 # Виды сообщений владельцу (см. tg/outbox.py): заказ дня остановлен сбоями
-# создания (Р-22) и звонками, которые АТС не довела до итога (Р-24).
+# создания (Р-22), звонками, которые АТС не довела до итога (Р-24), и сбоями
+# получения шлюза — сломан ключ или нет номера обзвона (Р-22).
 MAIL_LEADCALL_DAY_STOPPED = "leadcall_day_stopped"
 MAIL_LEADCALL_DAY_STOPPED_UNKNOWN = "leadcall_day_stopped_unknown"
+MAIL_LEADCALL_DAY_STOPPED_GATEWAY = "leadcall_day_stopped_gateway"
 
 # АТС не ответила на создание (таймаут, обрыв, 5xx — `call_api` бросает
 # ClientResponseError): автоинформатор мог появиться. Ответила ошибкой
@@ -75,6 +79,13 @@ def day_stopped_unknown_text(label: str, left: int) -> str:
             f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
 
 
+def day_stopped_gateway_text(label: str, error: str, left: int) -> str:
+    """Сообщение владельцу о стопе заказа: АТС три раза подряд не дала шлюз (Р-22)."""
+    return (f"⛔ Автообзвон «{label}» остановлен: АТС не даёт создать звонок "
+            f"(ключ или номер обзвона). Ошибка: {mask_in_text(error)}. "
+            f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -97,6 +108,9 @@ class LeadcallEngine:
         self.bot_pool = bot_pool
         self.rng = rng if rng is not None else random.Random()
         self.now = now
+        # Сбои шлюза подряд по заказу дня: строк звонка они не пишут, поэтому
+        # счёт — в памяти (перезапуск обнуляет), успех шлюза обнуляет счёт заказа.
+        self._gateway_failures: dict[int, int] = {}
 
     async def tick(self) -> None:
         await process_new_days(self.store, self.bot_pool, self.mail, self.settings, self.rng)
@@ -245,6 +259,25 @@ class LeadcallEngine:
         await self.mail.send(day_stopped_text(label, error, left),
                              kind=MAIL_LEADCALL_DAY_STOPPED, ref=call.day_id)
 
+    async def _gateway_failed(self, call: LeadcallCall, exc: Exception) -> None:
+        """Шлюз не получен (сломан ключ, нет номера обзвона, сеть): номер остаётся `planned`.
+
+        Третий сбой подряд по заказу — стоп заказа тем же путём, что Р-22.
+        """
+        failures = self._gateway_failures.get(call.day_id, 0) + 1
+        self._gateway_failures[call.day_id] = failures
+        log.error("Автообзвон: заказ дня №%s — шлюз АТС не получен, сбой %s подряд\n%s",
+                  call.day_id, failures, _trace(exc))
+        if failures < STOP_AFTER_FAILURES:
+            return
+        self._gateway_failures.pop(call.day_id, None)
+        left = await self.store.stop_day(call.day_id)
+        label = await self.store.day_label(call.day_id)
+        log.error("Автообзвон: заказ дня №%s остановлен — АТС %s раза подряд не дала шлюз, "
+                  "номеров вернулось %s", call.day_id, STOP_AFTER_FAILURES, left)
+        await self.mail.send(day_stopped_gateway_text(label, f"{type(exc).__name__}: {exc}", left),
+                             kind=MAIL_LEADCALL_DAY_STOPPED_GATEWAY, ref=call.day_id)
+
     # --- новый звонок ---
 
     async def _maybe_start(self, now: datetime, msk: datetime) -> None:
@@ -262,8 +295,14 @@ class LeadcallEngine:
         if call is None:
             return
 
-        # Шлюз — до намерения: его сбой не сжигает номер, проход просто повторится.
-        gateway = await self.informer.gateway_for(settings.leadcall_trunk_number)
+        # Шлюз — до намерения: его сбой не сжигает номер, проход просто повторится;
+        # третий сбой подряд — стоп заказа (`_gateway_failed`).
+        try:
+            gateway = await self.informer.gateway_for(settings.leadcall_trunk_number)
+        except Exception as exc:                       # noqa: BLE001 — ключ, шлюз, сеть
+            await self._gateway_failed(call, exc)
+            return
+        self._gateway_failures.pop(call.day_id, None)
         if not await self.store.start_dialing(call.id, now):
             return
         try:
