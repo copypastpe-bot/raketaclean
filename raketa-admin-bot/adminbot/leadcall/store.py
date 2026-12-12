@@ -115,7 +115,29 @@ class LeadcallCall:
     finished_at: Optional[datetime]
 
 
+@dataclass(frozen=True)
+class LeadcallCrmCall:
+    """Законченный звонок, по которому надо что-то записать в amoCRM (задача 3)."""
+
+    id: int
+    phone10: str
+    label: str                        # метка дня — название сделки
+    outcome: Optional[str]
+    deal_id: Optional[int]
+    started_at: Optional[datetime]
+    finished_at: Optional[datetime]
+
+
 _CALL_COLUMNS = "c.id, c.day_id, c.phone10, c.status, c.informer_id, c.started_at, c.finished_at"
+_CRM_SELECT = ("SELECT c.id, c.phone10, d.label, c.outcome, c.deal_id, c.started_at, "
+               "c.finished_at FROM adminbot.leadcall_calls c "
+               "JOIN adminbot.leadcall_days d ON d.id = c.day_id ")
+
+
+def _crm_call(row: asyncpg.Record) -> LeadcallCrmCall:
+    return LeadcallCrmCall(id=row["id"], phone10=row["phone10"], label=row["label"],
+                           outcome=row["outcome"], deal_id=row["deal_id"],
+                           started_at=row["started_at"], finished_at=row["finished_at"])
 
 
 def _call(row: Optional[asyncpg.Record]) -> Optional[LeadcallCall]:
@@ -284,3 +306,59 @@ class PgLeadcallStore:
                   AND ($1::timestamptz IS NULL OR d.created_at < $1)
                 """, created_before)
         return int(done.split()[-1])
+
+    # --- amoCRM: сделки и метка (задача 3) ---
+
+    async def deals_without_note(self) -> list[LeadcallCrmCall]:
+        """Сделка заведена, примечания ещё нет: `queued` с номером сделки."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                _CRM_SELECT + "WHERE c.deal_status = 'queued' AND c.deal_id IS NOT NULL "
+                "ORDER BY c.id")
+        return [_crm_call(row) for row in rows]
+
+    async def next_queued_deal(self) -> Optional[LeadcallCrmCall]:
+        """Старшая строка очереди сделок, по которой сделки ещё нет."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                _CRM_SELECT + "WHERE c.deal_status = 'queued' AND c.deal_id IS NULL "
+                "ORDER BY c.id LIMIT 1")
+        return None if row is None else _crm_call(row)
+
+    async def last_deal_created_at(self) -> Optional[datetime]:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT max(deal_created_at) FROM adminbot.leadcall_calls")
+
+    async def save_deal(self, call_id: int, deal_id: int, created_at: datetime) -> None:
+        """Номер сделки — сразу после создания; `deal_status` остаётся `queued`."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE adminbot.leadcall_calls SET deal_id = $2, deal_created_at = $3, "
+                "updated_at = now() WHERE id = $1", call_id, deal_id, created_at)
+
+    async def pending_metka(self) -> list[LeadcallCrmCall]:
+        """Линия ответила без «1» (`answered`, `pressed_2`), метки ещё нет."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                _CRM_SELECT + "WHERE c.status = 'done' "
+                "AND c.outcome IN ('answered', 'pressed_2') AND c.metka_status IS NULL "
+                "ORDER BY c.id")
+        return [_crm_call(row) for row in rows]
+
+    async def set_crm_status(self, call_id: int, *, deal_status: Optional[str] = None,
+                             metka_status: Optional[str] = None,
+                             error: Optional[str] = None) -> None:
+        """Отметка сделки или метки и текст последней ошибки (None — ошибки нет).
+
+        Пустой статус не трогает поле: сбой без сдачи пишет только `last_error`.
+        """
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls
+                SET deal_status = coalesce($2, deal_status),
+                    metka_status = coalesce($3, metka_status),
+                    last_error = $4, updated_at = now()
+                WHERE id = $1
+                """, call_id, deal_status, metka_status, error)

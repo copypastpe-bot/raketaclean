@@ -1,0 +1,245 @@
+"""amoCRM автообзвона: сделки нажавшим «1» и метка 1000 (ТЗ 2026-12-12, задача 3).
+
+`LeadcallCrm.tick` — шаг того же 30-секундного цикла автообзвона
+(`days.LeadcallLoop`), после шага звонков.
+
+Сделка. Нажавшему «1» шаг звонков ставит `deal_status='queued'`. Сделки
+выпускаются по одной: с 10:00 до 20:00 МСК, не чаще одной в 10 минут и только
+когда автозвонок никому не звонит — дальше сделку по тегу «Отклик на промо»
+ведёт он. Номер сделки пишется в базу сразу после создания, `deal_status` при
+этом остаётся `queued`; `created` — после примечания. Строка `queued` с номером
+сделки — «сделка есть, примечания нет»: повтор дописывает только примечание,
+второй сделки не заводит, и 10-минутная пауза к нему не применяется.
+
+Метка. Ответившим без «1» (`answered`, `pressed_2`) — 1000 в поле «Бонусные
+баллы» каждого контакта amoCRM, у которого среди телефонов есть этот номер;
+таких контактов нет — `no_contact`. Окна у метки нет.
+
+Сбой — повтор следующим проходом; три подряд — `failed`, по сделке ещё и
+сообщение владельцу. Счётчики сбоев живут в памяти процесса: перезапуск даёт
+строке ещё до трёх попыток (решение координатора). Текст ошибки в журнал и в
+`last_error` — с телефонами под маской.
+
+Репетиция (`LEADCALL_DRY_RUN`) строк звонков не заводит, поэтому шаг в ней
+ничего не делает — ни amoCRM, ни базы; клиент амо у неё всё равно
+`rehearsal_amo`, который писать не может.
+"""
+
+from __future__ import annotations
+
+import logging
+import traceback
+from datetime import datetime, time, timedelta, timezone
+from typing import Any, Callable, Optional
+
+from adminbot.amo import ids
+from adminbot.amo.fields import MOSCOW_TZ, contact_phones, enum_field
+from adminbot.autocall.leads import LEADCALL_TAG, PROMO_TAG
+from adminbot.leadcall.store import LeadcallCrmCall
+from adminbot.phone import for_owner, mask, mask_in_text
+from adminbot.promo_callback.sync import FALLBACK_NAME
+
+log = logging.getLogger("adminbot.leadcall")
+
+DEAL_FROM = time(10, 0)               # МСК: сделки выпускаются с 10:00
+DEAL_UNTIL = time(20, 0)              # МСК: до 20:00, дальше ждут утра
+DEAL_GAP = timedelta(seconds=600)     # не чаще одной сделки в 10 минут
+MAX_ATTEMPTS = 3                      # столько сбоев подряд — и строка `failed`
+METKA_BONUS = 1000                    # число в «Бонусных баллах» контакта
+
+DEAL_CREATED = "created"
+DEAL_FAILED = "failed"
+METKA_DONE = "done"
+METKA_NO_CONTACT = "no_contact"
+METKA_FAILED = "failed"
+
+# Вид сообщения владельцу (см. tg/outbox.py): сделку по нажавшему «1» завести не вышло.
+MAIL_LEADCALL_DEAL_FAILED = "leadcall_deal_failed"
+
+
+def note_text(pressed_at: datetime) -> str:
+    """Примечание в сделку: когда нажал «1» (по Москве) и что ему обещано."""
+    when = pressed_at.astimezone(MOSCOW_TZ).strftime("%d.%m %H:%M")
+    return (f"🤖 Автообзвон {when}: нажал «1». Начислено 1000 бонусов до 15.01, "
+            "в записи сказано «до конца декабря».")
+
+
+def deal_failed_text(phone10: str, error: str) -> str:
+    """Сообщение владельцу: телефон целиком — ему звонить самому."""
+    return (f"Автообзвон: не завёл сделку по {for_owner(phone10)} — позвоните сами. "
+            f"Ошибка: {error}")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _error_text(exc: BaseException) -> str:
+    return mask_in_text(str(exc) or type(exc).__name__)
+
+
+def _trace(exc: BaseException) -> str:
+    return mask_in_text("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+
+
+class LeadcallCrm:
+    """Шаг цикла автообзвона: сделки из очереди и метки в контактах amoCRM."""
+
+    def __init__(self, store: Any, amo: Any, own_pool: Any, mail: Any, settings: Any, *,
+                 now: Callable[[], datetime] = _utc_now) -> None:
+        self.store = store
+        self.amo = amo
+        self.own_pool = own_pool
+        self.mail = mail
+        self.settings = settings
+        self.now = now
+        self._deal_failures: dict[int, int] = {}
+        self._metka_failures: dict[int, int] = {}
+        # Контакт сделки по строке: заведённый контакт амо находит по телефону
+        # не сразу, а повтор после сбоя не должен заводить второй.
+        self._contacts: dict[int, int] = {}
+
+    async def tick(self) -> None:
+        if self.settings.leadcall_dry_run:
+            return
+        now = self.now()
+        await self._deals(now)
+        await self._metka()
+
+    # --- сделки ---
+
+    async def _deals(self, now: datetime) -> None:
+        # Сделка уже есть — только примечание, без окна и пауз.
+        for call in await self.store.deals_without_note():
+            await self._deal(call, now)
+
+        if not (DEAL_FROM <= now.astimezone(MOSCOW_TZ).time() < DEAL_UNTIL):
+            return
+        last = await self.store.last_deal_created_at()
+        if last is not None and now - last < DEAL_GAP:
+            return
+        if await self.store.autocall_busy():
+            return
+        call = await self.store.next_queued_deal()
+        if call is not None:
+            await self._deal(call, now)
+
+    async def _deal(self, call: LeadcallCrmCall, now: datetime) -> None:
+        deal_id = call.deal_id
+        try:
+            if deal_id is None:
+                contact_id = await self._deal_contact(call)
+                intent = await self.amo.create_lead(
+                    name=call.label, pipeline_id=ids.PIPELINE_PRIMARY,
+                    status_id=ids.PRIM_STAGE_NEW_LEAD, contact_id=contact_id,
+                    custom_fields=[enum_field(ids.FIELD_SOURCE, ids.SOURCE_ENUM_ACTIVE_SALE)],
+                    tags=[PROMO_TAG, LEADCALL_TAG])
+                if intent.entity_id is None:
+                    raise RuntimeError("amoCRM не вернула номер новой сделки")
+                deal_id = intent.entity_id
+                # Номер сделки — в базу сразу: повтор заведёт только примечание.
+                await self.store.save_deal(call.id, deal_id, now)
+            pressed_at = call.finished_at or call.started_at or now
+            await self.amo.add_note(deal_id, note_text(pressed_at))
+            await self.store.set_crm_status(call.id, deal_status=DEAL_CREATED)
+        except Exception as exc:                       # noqa: BLE001 — сбой CRM или базы
+            await self._deal_failed(call, exc)
+            return
+        self._deal_failures.pop(call.id, None)
+        self._contacts.pop(call.id, None)
+        log.info("Автообзвон: звонок №%s на %s — сделка #%s заведена", call.id,
+                 mask(call.phone10), deal_id)
+
+    async def _deal_contact(self, call: LeadcallCrmCall) -> int:
+        contact_id = self._contacts.get(call.id)
+        if contact_id is None:
+            found = await self._contacts_with_phone(call.phone10)
+            contact_id = found[0] if found else None
+        if contact_id is None:
+            created = await self.amo.create_contact(name=FALLBACK_NAME,
+                                                    phone="+7" + call.phone10)
+            if created.entity_id is None:
+                raise RuntimeError("amoCRM не вернула номер нового контакта")
+            contact_id = created.entity_id
+        self._contacts[call.id] = contact_id
+        return contact_id
+
+    async def _deal_failed(self, call: LeadcallCrmCall, exc: Exception) -> None:
+        attempts = self._deal_failures.get(call.id, 0) + 1
+        error = _error_text(exc)
+        log.warning("Автообзвон: звонок №%s на %s — сделка, попытка %s/%s не удалась: %s",
+                    call.id, mask(call.phone10), attempts, MAX_ATTEMPTS, error)
+        if attempts < MAX_ATTEMPTS:
+            self._deal_failures[call.id] = attempts
+            await self._save_quietly(call, error=error)
+            return
+        self._deal_failures.pop(call.id, None)
+        self._contacts.pop(call.id, None)
+        # Владельцу — только если строка и правда сдалась: иначе позвонят двое.
+        if await self._save_quietly(call, deal_status=DEAL_FAILED, error=error):
+            await self._tell_owner(call, error)
+
+    async def _tell_owner(self, call: LeadcallCrmCall, error: str) -> None:
+        try:
+            await self.mail.send(deal_failed_text(call.phone10, error),
+                                 kind=MAIL_LEADCALL_DEAL_FAILED, ref=call.id)
+        except Exception as exc:                       # noqa: BLE001 — строка уже `failed`
+            log.error("Автообзвон: звонок №%s — сообщение о несозданной сделке не ушло\n%s",
+                      call.id, _trace(exc))
+
+    # --- метка 1000 ---
+
+    async def _metka(self) -> None:
+        for call in await self.store.pending_metka():
+            try:
+                contact_ids = await self._contacts_with_phone(call.phone10)
+                for contact_id in contact_ids:
+                    await self.amo.set_contact_number_field(
+                        contact_id, field_id=ids.FIELD_CONTACT_BONUS, value=METKA_BONUS)
+                status = METKA_DONE if contact_ids else METKA_NO_CONTACT
+                await self.store.set_crm_status(call.id, metka_status=status)
+            except Exception as exc:                   # noqa: BLE001 — сбой CRM или базы
+                await self._metka_failed(call, exc)
+                continue
+            self._metka_failures.pop(call.id, None)
+            log.info("Автообзвон: звонок №%s на %s — метка %s, контактов %s", call.id,
+                     mask(call.phone10), status, len(contact_ids))
+
+    async def _metka_failed(self, call: LeadcallCrmCall, exc: Exception) -> None:
+        attempts = self._metka_failures.get(call.id, 0) + 1
+        error = _error_text(exc)
+        log.warning("Автообзвон: звонок №%s на %s — метка, попытка %s/%s не удалась: %s",
+                    call.id, mask(call.phone10), attempts, MAX_ATTEMPTS, error)
+        if attempts < MAX_ATTEMPTS:
+            self._metka_failures[call.id] = attempts
+            await self._save_quietly(call, error=error)
+            return
+        self._metka_failures.pop(call.id, None)
+        await self._save_quietly(call, metka_status=METKA_FAILED, error=error)
+
+    # --- общее ---
+
+    async def _contacts_with_phone(self, phone10: str) -> list[int]:
+        """Все контакты, у которых среди телефонов есть этот номер (10 цифр).
+
+        Амо ищет подстрокой, поэтому найденных проверяем сами, как
+        `PromoCallbackSync._find_contact`.
+        """
+        found: list[int] = []
+        for contact in await self.amo.find_contacts_by_phone(phone10):
+            contact_id = contact.get("id")
+            if contact_id is None or phone10 not in contact_phones(contact):
+                continue
+            if int(contact_id) not in found:
+                found.append(int(contact_id))
+        return found
+
+    async def _save_quietly(self, call: LeadcallCrmCall, **fields: Any) -> bool:
+        """Отметка сбоя сама не роняет проход: база бывает недоступна."""
+        try:
+            await self.store.set_crm_status(call.id, **fields)
+        except Exception as exc:                       # noqa: BLE001
+            log.error("Автообзвон: звонок №%s — отметка о сбое не записана\n%s",
+                      call.id, _trace(exc))
+            return False
+        return True
