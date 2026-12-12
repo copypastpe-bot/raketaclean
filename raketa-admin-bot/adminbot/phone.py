@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 # Номер начинается только с этих цифр — форматы, встречающиеся в боте и календаре.
@@ -72,6 +73,18 @@ def mask(raw: Optional[str]) -> str:
     if digits is None:
         return "…"
     return "…" + digits[-4:]
+
+
+_LONG_NUMBER = re.compile(r"\+?\d{10,}")
+
+
+def mask_in_text(text: str) -> str:
+    """Замаскировать все телефоны внутри текста (текст ошибки, трассировка).
+
+    Последовательность из 10 и более цифр, с `+` или без, заменяется на mask().
+    Короткие числа (id, суммы) остаются как есть.
+    """
+    return _LONG_NUMBER.sub(lambda m: mask(m.group(0)), text)
 
 
 def for_owner(raw: Optional[str]) -> str:

@@ -17,12 +17,13 @@ import asyncio
 import logging
 import random
 import re
+import traceback
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
 from adminbot.leadcall.select import (
     KIND_PHONES, SOURCE_MANUAL, Candidate, pick)
 from adminbot.leadcall.store import LeadcallDay, load_candidates
-from adminbot.phone import for_owner, mask
+from adminbot.phone import for_owner, mask, mask_in_text
 
 log = logging.getLogger("adminbot.leadcall")
 
@@ -83,8 +84,9 @@ async def process_new_days(store: Any, bot_pool: Any, mail: Any, settings: Any,
                 log.info("Автообзвон: заказ дня №%s разобран — %s номеров",
                          day.id, len(plan))
         except Exception as exc:                       # noqa: BLE001 — любой сбой разбора
-            log.exception("Автообзвон: заказ дня №%s не разобран", day.id)
-            await store.fail_day(day.id, f"{type(exc).__name__}: {exc}")
+            log.error("Автообзвон: заказ дня №%s не разобран\n%s", day.id,
+                      mask_in_text("".join(traceback.format_exception(exc))))
+            await store.fail_day(day.id, mask_in_text(f"{type(exc).__name__}: {exc}"))
         handled += 1
     return handled
 
@@ -107,9 +109,10 @@ class LeadcallLoop:
         for tick in self.ticks:
             try:
                 await tick()
-            except Exception:                          # noqa: BLE001
-                log.exception("Автообзвон: шаг %s не удался",
-                              getattr(tick, "__qualname__", tick))
+            except Exception as exc:                   # noqa: BLE001
+                log.error("Автообзвон: шаг %s не удался\n%s",
+                          getattr(tick, "__qualname__", tick),
+                          mask_in_text("".join(traceback.format_exception(exc))))
 
     async def run_forever(self, stop: Optional[asyncio.Event] = None) -> None:
         while stop is None or not stop.is_set():

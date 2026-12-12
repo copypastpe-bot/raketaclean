@@ -1,4 +1,4 @@
-from adminbot.phone import normalize_phone, last10
+from adminbot.phone import normalize_phone, last10, mask_in_text
 
 CASES = [
     ("89601861067", "9601861067"),
@@ -19,3 +19,10 @@ def test_last10():
 def test_normalize_plus7():
     assert normalize_phone("89601861067") == "+79601861067"
     assert normalize_phone("нет номера") is None              # НЕ возвращаем мусор (отличие от bot.py)
+
+
+def test_mask_in_text():
+    assert mask_in_text("Key (phone10)=(9991234567) already exists.") == \
+        "Key (phone10)=(…4567) already exists."
+    assert mask_in_text("звонок на +79991234567 и 79991234568") == "звонок на …4567 и …4568"
+    assert mask_in_text("заказ 1407397, сумма 3300") == "заказ 1407397, сумма 3300"

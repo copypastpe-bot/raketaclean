@@ -271,7 +271,7 @@ async def test_fresh_day_plans_without_already_called(pool):
         ("9990000002", "leads", 2)]
 
 
-async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool):
+async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool, caplog):
     """Сбой разбора — failed с текстом, строк нет; следующий заказ разбирается."""
     store = PgLeadcallStore(pool)
     await store.plan_day(await _day(pool, "phones", 1, phones=["9990000001"]),
@@ -284,6 +284,9 @@ async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool):
                                      random.Random(1))
 
     assert handled == 3
+    broken_error = (await _day_row(pool, broken))["last_error"]
+    assert "9990000001" not in broken_error and "…0001" in broken_error
+    assert "9990000001" not in caplog.text and "…0001" in caplog.text
     for day_id in (broken, bad_format):
         row = await _day_row(pool, day_id)
         assert row["status"] == "failed" and row["last_error"]
