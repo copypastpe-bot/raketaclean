@@ -8,7 +8,7 @@
 > Запрещены вывод команд, квитанции деплоя, разделы «проверено» с командами.
 
 project: raketaclean
-last_updated: 2026-12-12
+last_updated: 2026-12-13
 updated_by: claude (Opus 5.5)
 status: active
 confidence: high
