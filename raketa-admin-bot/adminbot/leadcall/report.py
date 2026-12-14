@@ -15,9 +15,10 @@
 `updated_at` за день; «Сделок ждут утра» — строки кампании с `deal_status='queued'`
 за всё время. Бонусы — строки `public.leadcall_applied` рабочего бота с
 `action='bonus'` по звонкам блока за день; чтение через `bot_pool`, как всё в схеме
-`public`. «Ждут завтра» — `planned` не снятых кампаний (как
-`PgLeadcallStore.waiting_count`) с разбивкой по кампаниям; активная пауза робота —
-последней строкой.
+`public`. «В очереди» — `planned` не снятых кампаний (как
+`PgLeadcallStore.waiting_count`) с разбивкой по кампаниям: в скобках только кампании
+с ненулём, при нуле — `В очереди: 0` (ответ владельца 14.12);
+активная пауза робота — последней строкой.
 
 Отметка ставится после `mail.send`, даже если Telegram сейчас не принял: такое
 сообщение почта досылает сама (`tg/outbox.py`), а второй итог стал бы вторым
@@ -148,7 +149,7 @@ def day_text(day: date, blocks: list[CampaignStats], waiting: list[tuple[str, in
             f"Сделок ждут утра: {s.deals_queued}",
         ]
     total = sum(n for _, n in waiting)
-    tail = f"Ждут завтра: {total}"
+    tail = f"В очереди: {total}"
     if waiting:
         tail += " (" + ", ".join(f"{name} — {n}" for name, n in waiting) + ")"
     lines.append(tail)

@@ -169,7 +169,7 @@ async def test_report_two_campaigns(pool):
     await _calls(pool, d1, 1, status="expired", started_at=None, updated_at=msk(0, 1))
     await _waiting(pool, d1, 2)
 
-    # Третья кампания сегодня не звонила: блока нет, но номера ждут завтра.
+    # Третья кампания сегодня не звонила: блока нет, но номера в очереди.
     await _waiting(pool, d3, 1)
 
     mail = await _report_at(pool, msk(20, 5))
@@ -203,7 +203,7 @@ async def test_report_two_campaigns(pool):
         "Снято по слову владельца: 0\n"
         "Кампания закончилась, не дождались: 0\n"
         "Сделок ждут утра: 0\n"
-        "Ждут завтра: 7 (Автообзвон — 1 — лиды — 2, Автообзвон — 2 — клиенты — 4, "
+        "В очереди: 7 (Автообзвон — 1 — лиды — 2, Автообзвон — 2 — клиенты — 4, "
         "Автообзвон — 3 — старые — 1)"
     )
     assert await _reports(pool) == [DAY]
@@ -214,7 +214,7 @@ async def test_report_on_removed_only(pool):
     day_id = await _day(pool, stopped, msk(9, day=12))
     await _calls(pool, day_id, 1, outcome="no_answer", started_at=msk(11, day=12))
     await _calls(pool, day_id, 2, status="removed", started_at=None, updated_at=msk(10, 1))
-    await _waiting(pool, day_id, 1)                    # снятая кампания не ждёт завтра
+    await _waiting(pool, day_id, 1)                    # снятая кампания не в очереди
 
     mail = await _report_at(pool, msk(20, 5))
 
@@ -232,7 +232,7 @@ async def test_report_on_removed_only(pool):
         "Снято по слову владельца: 2\n"
         "Кампания закончилась, не дождались: 0\n"
         "Сделок ждут утра: 0\n"
-        "Ждут завтра: 0"
+        "В очереди: 0"
     ]
 
 async def test_report_skips_quiet_day(pool):
@@ -273,7 +273,7 @@ async def test_report_shows_pause(pool):
     assert len(mail.sent) == 1
     assert mail.sent[0][0].split("\n")[-3:] == [
         "Сделок ждут утра: 0",
-        "Ждут завтра: 3 (Автообзвон — 1 — лиды — 3)",
+        "В очереди: 3 (Автообзвон — 1 — лиды — 3)",
         "Автообзвон на паузе с 14.12 14:31, ждут: 3",
     ]
 
