@@ -265,6 +265,17 @@ async def test_migration_024_twice(pool):
     assert [(c["status"], c["skip_reason"]) for c in calls] == [("skipped", "уже звонили")]
 
 
+async def test_removed_skip_day_stays_removed(pool):
+    """День «не звоним», убранный агентом, повторный прогон 024 не возвращает."""
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM adminbot.leadcall_skip_days WHERE day = '2027-01-02'")
+        await conn.execute(MIGRATION_024.read_text())
+        skip_days = {row["day"] for row in await conn.fetch(
+            "SELECT day FROM adminbot.leadcall_skip_days")}
+
+    assert len(skip_days) == 8 and date(2027, 1, 2) not in skip_days
+
+
 async def test_backfill_december(pool):
     """Заказы как на сервере 14.12 → кампания на каждую метку и пробная для №2."""
     l1, l2 = "Автообзвон — 1 — лиды", "Автообзвон — 2 — клиенты"

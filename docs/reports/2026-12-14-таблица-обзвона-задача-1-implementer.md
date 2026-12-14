@@ -130,3 +130,24 @@ leadcall (store, engine, crm, report) → `58 passed in 5.25s`.
 - `store.expire_planned()` и `stop_day()` по-прежнему переводят строки в `not_reached` — это задача 3.
 - Длинные строки (больше 100 символов) были и раньше: `tests/test_leadcall_store.py:188`,
   `tests/test_leadcall_engine.py:462`.
+
+## Круг правок 1
+
+Решения координатора по сомнениям (14.12):
+
+1. Засев дней «не звоним» изменён. Таблица `leadcall_skip_days` теперь создаётся и засевается 9 датами
+   в одном блоке `DO $$ … $$`, и только если её ещё нет (`to_regclass(...) IS NULL`). Повторный прогон
+   024 таблицу не трогает, и убранный агентом день не возвращается. Добавлен тест
+   `test_removed_skip_day_stays_removed`: 024 накатана фикстурой, тест удаляет 02.01.2027, накатывает
+   024 ещё раз и проверяет, что осталось 8 дней и 02.01 среди них нет.
+2. Имя `leadcall_calls_status_check` координатор сверил на сервере: совпадает, ничего не менялось.
+3. Пустая метка в текстах стопа до задач 3–4 принята, ничего не менялось.
+
+Проверка (реальный вывод):
+
+- `TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' /Users/evgenijpastusenko/Projects/raketaclean/raketa-admin-bot/.venv/bin/python -m pytest tests/test_leadcall_store.py -q 2>&1 | tail -3`
+  → `16 passed in 2.37s`.
+- Сравнение старого и нового засева через `psql`. Удалить 02.01, накатить 024 из `0d1fd5a`: в таблице
+  `9` дней, день вернулся. Удалить 02.01, накатить новую 024: `8` дней.
+- Все миграции через `psql -v ON_ERROR_STOP=1 -q -f` два прохода подряд на чистой схеме: `pass 1 done`,
+  `pass 2 done`, дней «не звоним» `9`.

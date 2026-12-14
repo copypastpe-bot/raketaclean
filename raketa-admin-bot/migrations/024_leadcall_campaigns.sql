@@ -64,16 +64,21 @@ CREATE TABLE IF NOT EXISTS adminbot.leadcall_campaigns (
 );
 
 -- Дни «не звоним»: в эти даты (МСК) новый звонок не начинается.
-CREATE TABLE IF NOT EXISTS adminbot.leadcall_skip_days (
-    day   date PRIMARY KEY,
-    note  text
-);
-
--- С самого начала — новогодние праздники, 31.12.2026–08.01.2027 включительно.
-INSERT INTO adminbot.leadcall_skip_days (day, note)
-SELECT d::date, 'новогодние праздники'
-FROM generate_series(date '2026-12-31', date '2027-01-08', interval '1 day') AS d
-ON CONFLICT DO NOTHING;
+-- С самого начала — новогодние праздники, 31.12.2026–08.01.2027 включительно. Засев —
+-- только вместе с созданием таблицы: миграция идёт на каждом выкате, и день, убранный
+-- агентом по слову владельца, не должен вернуться.
+DO $$
+BEGIN
+    IF to_regclass('adminbot.leadcall_skip_days') IS NULL THEN
+        CREATE TABLE adminbot.leadcall_skip_days (
+            day   date PRIMARY KEY,
+            note  text
+        );
+        INSERT INTO adminbot.leadcall_skip_days (day, note)
+        SELECT d::date, 'новогодние праздники'
+        FROM generate_series(date '2026-12-31', date '2027-01-08', interval '1 day') AS d;
+    END IF;
+END$$;
 
 -- Пауза всего робота (Р-29): ставит робот по стоп-крану, снимает агент по слову
 -- владельца. Активная — строка с `resumed_at IS NULL`, такая не больше одной.
