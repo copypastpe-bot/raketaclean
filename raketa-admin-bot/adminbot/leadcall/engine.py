@@ -26,6 +26,8 @@
 номер остаётся `planned`. Идущий звонок доводится и на паузе.
 
 Запись звонка — файл кампании строки (`audio`) в папке записей `leadcall_audio_dir`.
+Он проверяется перед каждым звонком, до шлюза (ответ владельца 15.12): нет или не
+читается — пауза робота сразу, номер остаётся `planned`.
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import traceback
 from datetime import date, datetime, time, timedelta, timezone
@@ -90,6 +93,11 @@ def gateway_reason(error: str) -> str:
     """Причина паузы: АТС три раза подряд не дала шлюз — ключ или номер обзвона (Р-22)."""
     return (f"АТС не даёт создать звонок (ключ или номер обзвона). "
             f"Ошибка: {mask_in_text(error)}")
+
+
+def audio_missing_reason(audio: str) -> str:
+    """Причина паузы: файла записи кампании нет в папке записей или он не читается."""
+    return f"нет файла записи {audio}"
 
 
 def precall_error_reason(error: str) -> str:
@@ -340,6 +348,11 @@ class LeadcallEngine:
             return
         campaign = await self.store.campaign(call.campaign_id)
         audio_path = str(Path(settings.leadcall_audio_dir) / campaign.audio)
+        # Файл записи — перед каждым звонком, и пробным тоже (ответ владельца 15.12): нет
+        # или не читается — пауза сразу, номер остаётся `planned`, счёт сбоев АТС не растёт.
+        if not (os.path.isfile(audio_path) and os.access(audio_path, os.R_OK)):
+            await self._pause(audio_missing_reason(campaign.audio), call.id)
+            return
 
         # Шлюз — до намерения: его сбой не сжигает номер, попытка повторится через
         # паузу между звонками; третий сбой подряд — пауза робота (`_gateway_failed`).

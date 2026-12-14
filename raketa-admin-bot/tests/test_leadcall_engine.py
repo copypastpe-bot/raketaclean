@@ -34,7 +34,10 @@ ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = sorted((ROOT / "migrations").glob("*.sql"))
 
 P1, P2 = "9990000001", "9990000002"
-AUDIO_DIR = "/opt/raketa-admin-bot/audio-test"   # папка записей; подделка АТС файл не читает
+# Папка записей — своя на каждый тест (`audio_dir`): робот проверяет файл перед звонком,
+# подделка АТС файл не читает.
+AUDIO_DIR = ""
+AUDIO_FILES = ("raketa-1000_v3.wav", "test-7.wav", "test-8.wav")
 TRUNK = "79040437523"
 
 
@@ -97,6 +100,15 @@ async def pool():
             for table in _BOT_TABLES:
                 await conn.execute(f"DROP TABLE IF EXISTS public.{table}")
         await pool.close()
+
+
+@pytest.fixture(autouse=True)
+def audio_dir(tmp_path, monkeypatch):
+    """Папка записей с файлами кампаний тестов; `AUDIO_DIR` указывает на неё."""
+    for name in AUDIO_FILES:
+        (tmp_path / name).write_bytes(b"RIFF")
+    monkeypatch.setitem(globals(), "AUDIO_DIR", str(tmp_path))
+    return tmp_path
 
 
 LABEL = "Автообзвон — 1 — лиды"
@@ -932,6 +944,50 @@ async def test_pause_set_when_queue_count_fails(pool, caplog):
     await engine._pause("АТС три звонка подряд не довела до итога", 8)   # пауза уже стоит
     assert (engine._gateway_failures, engine._precall_failures) == (0, 0)
     assert len(engine.mail.sent) == 1 and len(counted) == 1
+
+
+# --- файл записи — перед каждым звонком, до шлюза (ответ владельца 15.12) ---
+
+async def _no_audio_pauses(pool, call, fake, engine, audio):
+    """Пауза сразу, до шлюза и до `start_dialing`: номер `planned`, сбоев АТС нет."""
+    row = await _row(pool, call)
+    assert (row["status"], row["started_at"]) == ("planned", None)
+    assert fake.gateway_asked == 0 and fake.created == []
+    assert engine.mail.sent == [(
+        f"⛔ Автообзвон на паузе: нет файла записи {audio}. В очереди ждут: 1. "
+        "Снять паузу — скажите агенту.", MAIL_LEADCALL_PAUSED, call)]
+    assert await engine.store.active_pause() is not None
+    assert await engine.store.failed_in_a_row(1) is False
+
+
+@pytest.mark.parametrize("probe", [False, True])
+async def test_missing_audio_pauses_before_call(pool, probe):
+    """Файла записи нет — пауза робота; и для пробной строки."""
+    day = await _day(pool, created_at=msk(8), campaign_id=await _campaign(
+        pool, "Без записи", probe=probe, audio="missing.wav"))
+    call = await _call(pool, day, P1, probe=probe)
+    fake = FakeInformer()
+    engine = _engine(pool, fake, Clock(msk(11)))
+
+    await engine.tick()
+
+    await _no_audio_pauses(pool, call, fake, engine, "missing.wav")
+
+
+async def test_unreadable_audio_pauses_before_call(pool, audio_dir):
+    """Файл записи есть, но не читается — то же, что нет файла (M1 итогового ревью)."""
+    locked = audio_dir / "locked.wav"
+    locked.write_bytes(b"RIFF")
+    locked.chmod(0)
+    day = await _day(pool, created_at=msk(8), campaign_id=await _campaign(
+        pool, "Запись не читается", audio="locked.wav"))
+    call = await _call(pool, day, P1)
+    fake = FakeInformer()
+    engine = _engine(pool, fake, Clock(msk(11)))
+
+    await engine.tick()
+
+    await _no_audio_pauses(pool, call, fake, engine, "locked.wav")
 
 
 # --- очередь: не сгорает, «звоним до», снятие, дни «не звоним» (ТЗ 2026-12-14, задача 3) ---
