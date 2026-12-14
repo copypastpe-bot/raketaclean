@@ -167,6 +167,9 @@ async def test_report_two_campaigns(pool):
     await _calls(pool, d1, 2, status="skipped", started_at=None, updated_at=msk(12))
     await _calls(pool, d1, 1, status="skipped", started_at=None, updated_at=msk(12, day=13))
     await _calls(pool, d1, 1, status="expired", started_at=None, updated_at=msk(0, 1))
+    # Старая декабрьская строка: до таблицы обзвона гасла в 18:00 как `not_reached`.
+    # Звонка не было, смена статуса — сегодня: ни в один счётчик и в очередь не входит.
+    await _calls(pool, d1, 1, status="not_reached", started_at=None, updated_at=msk(18))
     await _waiting(pool, d1, 2)
 
     # Третья кампания сегодня не звонила: блока нет, но номера в очереди.
