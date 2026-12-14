@@ -3,9 +3,10 @@
 ТЗ 2026-12-12, задача 2; ТЗ 2026-12-14 «таблица обзвона», задачи 3–4.
 
 `LeadcallEngine.tick` — шаг цикла автообзвона (раз в 30 секунд, `days.LeadcallLoop`).
-За проход: разобрать новые порции, убрать из очереди строки кампаний, у которых прошла
-дата «звоним до» (`expired`), и снятых кампаний (`removed`), довести идущий звонок —
-а если идущего нет, начать следующий. В день «не звоним» очередь не убирается: такие
+За проход: убрать из очереди строки кампаний, у которых прошла дата «звоним до»
+(`expired`), и снятых кампаний (`removed`), затем разобрать новые порции, довести идущий
+звонок — а если идущего нет, начать следующий. День «не звоним» читается один раз за
+проход. В день «не звоним» очередь не убирается: такие
 строки отмечаются в первый рабочий день и попадают в его итог. Очередь не сгорает:
 `planned`, до которых не дошли к 17:58, ждут следующего утра. Звонок один за раз:
 автоинформатор на один номер, не чаще одного в `leadcall_gap_sec`, с 10:00 до 17:58 МСК
@@ -151,10 +152,14 @@ class LeadcallEngine:
 
     async def tick(self) -> None:
         now = self.now()
+        msk = now.astimezone(MOSCOW_TZ)
+        skip_day = await self.store.is_skip_day(msk.date())   # один раз за проход
+        # Очередь — до разбора новых порций: номера снятой (закончившейся) кампании,
+        # переложенные агентом в новую в том же проходе, уже не `planned` и «звонили»
+        # не считаются (I1 итогового ревью).
+        await self._tidy_queue(msk.date(), skip_day)
         await process_new_days(self.store, self.bot_pool, self.mail, self.settings, self.rng,
                                now=now)
-        msk = now.astimezone(MOSCOW_TZ)
-        await self._tidy_queue(msk.date())
 
         active = await self.store.active_call()
         if active is not None:
@@ -163,17 +168,17 @@ class LeadcallEngine:
             else:
                 await self._advance_waiting(active, now)
             return
-        await self._maybe_start(now, msk)
+        await self._maybe_start(now, msk, skip_day)
 
     # --- очередь ---
 
-    async def _tidy_queue(self, today_msk: date) -> None:
+    async def _tidy_queue(self, today_msk: date, skip_day: bool) -> None:
         """Убрать из очереди строки, которым звонить уже не надо: «звоним до» прошла, снята.
 
-        В день «не звоним» не убирает: строки отмечаются в первый рабочий день и
-        попадают в его итог (уточнение владельца 14.12).
+        В день «не звоним» (`skip_day`) не убирает: строки отмечаются в первый рабочий
+        день и попадают в его итог (уточнение владельца 14.12).
         """
-        if await self.store.is_skip_day(today_msk):
+        if skip_day:
             return
         expired = await self.store.expire_campaigns(today_msk)
         if expired:
@@ -325,13 +330,13 @@ class LeadcallEngine:
 
     # --- новый звонок ---
 
-    async def _maybe_start(self, now: datetime, msk: datetime) -> None:
+    async def _maybe_start(self, now: datetime, msk: datetime, skip_day: bool) -> None:
         settings = self.settings
         if not settings.leadcall_enabled or settings.leadcall_dry_run:
             return
         if not (CALL_FROM <= msk.time() < CALL_LAST_START):
             return
-        if await self.store.is_skip_day(msk.date()):
+        if skip_day:
             return
         if await self.store.active_pause() is not None:
             return

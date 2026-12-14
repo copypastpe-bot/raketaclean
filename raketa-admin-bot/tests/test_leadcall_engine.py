@@ -1099,6 +1099,51 @@ async def test_skip_day_keeps_queue_untouched(pool):
     assert fake.created == []
 
 
+async def test_stopped_numbers_moved_to_new_campaign_same_tick(pool):
+    """I1 итогового ревью: агент снял кампанию и в том же проходе поставил её номера
+    в новую. Очередь убирается до разбора порций: старые строки `removed`, «звонили»
+    не считаются — новая порция ставит все номера."""
+    old_id = await _campaign(pool, "Снята")
+    old_day = await _day(pool, created_at=msk(8), campaign_id=old_id)
+    old = [await _call(pool, old_day, phone) for phone in (P1, P2)]
+    await _sql(pool, "UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                     "stopped_at = now() WHERE id = $1", old_id)
+    new_day = await _day(pool, created_at=msk(9), status="new", phones=[P1, P2],
+                         campaign_id=await _campaign(pool, "Исправленная"))
+    engine = _engine(pool, FakeInformer(), Clock(msk(9, 30)))   # до окна звонков
+
+    await engine.tick()
+
+    assert [(await _row(pool, i))["status"] for i in old] == ["removed"] * 2
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT phone10, status FROM adminbot.leadcall_calls "
+                                "WHERE day_id = $1 ORDER BY phone10", new_day)
+        skipped = await conn.fetchval(
+            "SELECT skipped_count FROM adminbot.leadcall_days WHERE id = $1", new_day)
+    assert [(r["phone10"], r["status"]) for r in rows] == [(P1, "planned"), (P2, "planned")]
+    assert skipped == 0
+
+
+async def test_skip_day_read_once_per_tick(pool):
+    """День «не звоним» читается один раз за проход — и для уборки очереди, и для звонков."""
+    day = await _day(pool, created_at=msk(8))
+    await _call(pool, day, P1)
+    fake = FakeInformer()
+    engine = _engine(pool, fake, Clock(msk(11)))
+    asked = []
+    read = engine.store.is_skip_day
+
+    async def counted(day):
+        asked.append(day)
+        return await read(day)
+
+    engine.store.is_skip_day = counted
+    await engine.tick()
+
+    assert asked == [date(2026, 12, 14)]
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+
+
 # --- проверка перед звонком (ТЗ 2026-12-14, задача 3) ---
 
 async def _order(pool, order_id, *, phone=None, digits=None, created_at):
