@@ -14,13 +14,14 @@
 рассылок, «стоп», заказ после постановки в очередь. Есть причина — строка `skipped`,
 и в том же проходе берётся следующая: пауза между звонками на пропуск не тратится.
 
-Три стоп-крана — пауза всего робота до слова владельца и одно сообщение (Р-29,
+Стоп-краны — пауза всего робота до слова владельца и одно сообщение (Р-29,
 уточняет Р-22 (1) и Р-24 (2)): АТС три раза подряд не создала звонок; три раза подряд
 не дала шлюз (сломан ключ, нет номера обзвона; попытки — через паузу между звонками,
 номер не тратится); три звонка подряд «итог неизвестен» (звонок создан, а FINISH нет
 15 минут — перед «неизвестно» робот один раз смотрит историю АТС, Р-24 (1)). Счёт —
-по всем кампаниям, только звонки после снятия последней паузы. Идущий звонок
-доводится и на паузе.
+по всем кампаниям, только звонки после снятия последней паузы. Четвёртый (слово
+владельца 14.12): проверка перед звонком три прохода подряд не прочитала базу бота —
+номер остаётся `planned`. Идущий звонок доводится и на паузе.
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -54,7 +55,7 @@ HISTORY_TIMEOUT = timedelta(minutes=10)   # от finished_at: нет запис�
 HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at минус минута
 
 ERROR_NOT_CREATED = "звонок не создан"
-STOP_AFTER_FAILURES = 3               # столько сбоев создания (или шлюза) подряд — пауза робота
+STOP_AFTER_FAILURES = 3               # сбоев создания (шлюза, проверки) подряд — пауза робота
 STOP_AFTER_UNKNOWN = 3                # столько «итог неизвестен» подряд — пауза робота
 PRECALL_SKIPS_PER_TICK = 10           # пропусков проверкой за проход; дальше — следующим
 
@@ -84,6 +85,11 @@ def gateway_reason(error: str) -> str:
     """Причина паузы: АТС три раза подряд не дала шлюз — ключ или номер обзвона (Р-22)."""
     return (f"АТС не даёт создать звонок (ключ или номер обзвона). "
             f"Ошибка: {mask_in_text(error)}")
+
+
+def precall_error_reason(error: str) -> str:
+    """Причина паузы: проверка перед звонком три прохода подряд не прочитала базу бота."""
+    return f"не читается база бота для проверки перед звонком. Ошибка: {mask_in_text(error)}"
 
 
 def paused_text(reason: str, waiting: int) -> str:
@@ -120,6 +126,9 @@ class LeadcallEngine:
         # счёт и момент, пауза робота — счёт.
         self._gateway_failures = 0
         self._gateway_failed_at: Optional[datetime] = None
+        # Проходы подряд, в которых проверка перед звонком не прочитала базу бота: тоже
+        # в памяти; обнуляют успешная проверка и пауза робота.
+        self._precall_failures = 0
 
     async def tick(self) -> None:
         now = self.now()
@@ -151,6 +160,7 @@ class LeadcallEngine:
     async def _pause(self, reason: str, ref: int) -> None:
         """Стоп-кран: пауза всего робота и одно сообщение владельцу; пауза уже есть — молча."""
         self._gateway_failures = 0
+        self._precall_failures = 0
         if not await self.store.pause(reason):
             return
         waiting = await self.store.waiting_count()
@@ -339,14 +349,25 @@ class LeadcallEngine:
         Пробные строки идут мимо проверки (Р-29). После `PRECALL_SKIPS_PER_TICK` пропусков
         за проход — None: окно 17:58 и автозвонок проверены до цикла, а каждая проверка —
         запрос к базе бота; остальное — следующим проходом (промежуток между звонками
-        пропуск не тратит).
+        пропуск не тратит). База бота не прочиталась — None, номер остаётся `planned`;
+        третий такой проход подряд — пауза робота.
         """
         skipped = 0
         while True:
             call = await self.store.next_planned()
             if call is None or call.probe:
                 return call
-            reason = await precall_reason(self.bot_pool, call.phone10, call.queued_at)
+            try:
+                reason = await precall_reason(self.bot_pool, call.phone10, call.queued_at)
+            except Exception as exc:                   # noqa: BLE001 — база бота, сеть
+                self._precall_failures += 1
+                log.error("Автообзвон: проверка перед звонком не прочитала базу бота, "
+                          "сбой %s подряд\n%s", self._precall_failures, _trace(exc))
+                if self._precall_failures >= STOP_AFTER_FAILURES:
+                    await self._pause(precall_error_reason(f"{type(exc).__name__}: {exc}"),
+                                      call.id)
+                return None
+            self._precall_failures = 0
             if reason is None:
                 return call
             await self.store.skip_call(call.id, reason)

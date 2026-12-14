@@ -318,11 +318,11 @@ class PgLeadcallStore:
         return _call(row)
 
     async def next_planned(self) -> Optional[LeadcallCall]:
-        """Следующий номер очереди: старшая порция (любой кампании), затем порядок строк."""
+        """Следующий номер: пробные строки первыми, затем старшая порция и порядок строк."""
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 _CALL_FROM + "WHERE c.status = 'planned' "
-                "ORDER BY d.created_at, c.day_id, c.id LIMIT 1")
+                "ORDER BY c.probe DESC, d.created_at, c.day_id, c.id LIMIT 1")
         return _call(row)
 
     async def last_started_at(self) -> Optional[datetime]:

@@ -1066,6 +1066,103 @@ async def test_probe_skips_precall(pool):
     assert [c["phone11"] for c in fake.created] == ["7" + P1]
 
 
+async def test_probe_called_first(pool):
+    """Пробные строки — раньше всех: порция пробы, добавленная после обычной, звонится первой."""
+    day = await _day(pool, created_at=msk(8))
+    usual = [await _call(pool, day, phone) for phone in (P2, P3)]
+    probe_day = await _day(pool, created_at=msk(9), campaign_id=await _campaign(
+        pool, "Проба владельца", probe=True))
+    probe = await _call(pool, probe_day, P1, probe=True)
+    fake, clock = FakeInformer(), Clock(msk(11))
+
+    await _engine(pool, fake, clock).tick()
+
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+    assert (await _row(pool, probe))["status"] == "dialing"
+    assert [(await _row(pool, i))["status"] for i in usual] == ["planned"] * 2
+
+
+# --- база бота не читается при проверке перед звонком: четвёртый стоп-кран (14.12) ---
+
+class FlakyPrecall:
+    """Подмена `precall_reason`: по очереди отдаёт заданные итоги; исключение — бросает."""
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.asked = []
+
+    async def __call__(self, bot_pool, phone10, queued_at):
+        self.asked.append(phone10)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+async def test_pause_after_three_precall_failures(pool, monkeypatch, caplog):
+    error = ConnectionRefusedError("база бота недоступна, номер 79990000001")
+    precall = FlakyPrecall([error, error, error, error])
+    monkeypatch.setattr("adminbot.leadcall.engine.precall_reason", precall)
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+
+    for at in (msk(11), msk(11, 0, 30)):
+        clock.at = at
+        await engine.tick()                    # сбои 1 и 2: звонка нет, номер не тронут
+    assert engine.mail.sent == []
+    clock.at = msk(11, 1)
+    await engine.tick()                        # сбой 3 подряд — пауза робота
+
+    row = await _row(pool, first)
+    assert (row["status"], row["started_at"]) == ("planned", None)
+    assert fake.created == [] and fake.gateway_asked == 0
+    assert engine.mail.sent == [(
+        "⛔ Автообзвон на паузе: не читается база бота для проверки перед звонком. "
+        "Ошибка: ConnectionRefusedError: база бота недоступна, номер …0001. "
+        "В очереди ждут: 1. Снять паузу — скажите агенту.", "leadcall_paused", first)]
+    assert "9990000001" not in caplog.text
+
+    clock.at = msk(11, 1, 30)
+    await engine.tick()                        # пауза: проверку не зовём
+    assert len(precall.asked) == 3
+
+    await _sql(pool, "UPDATE adminbot.leadcall_pauses SET resumed_at = $1 "
+                     "WHERE resumed_at IS NULL", msk(11, 2))   # агент снял паузу
+    clock.at = msk(11, 2, 30)
+    await engine.tick()                        # после паузы счёт с нуля: сбой 1
+    assert len(precall.asked) == 4 and len(engine.mail.sent) == 1
+    assert await engine.store.active_pause() is None
+
+
+async def test_precall_failures_reset_by_success(pool, monkeypatch):
+    """Два сбоя проверки и успешная проверка — паузы нет, счёт с нуля."""
+    error = ConnectionRefusedError("база бота недоступна")
+    precall = FlakyPrecall([error, error, None, error, error])
+    monkeypatch.setattr("adminbot.leadcall.engine.precall_reason", precall)
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    for at in (msk(11), msk(11, 0, 30), msk(11, 1)):
+        clock.at = at
+        await engine.tick()                    # сбой, сбой, успех — звонок P1
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+    fake.finish("inf-1", success=False)
+    clock.at = msk(11, 1, 30)
+    await engine.tick()                        # итог звонка
+    for at in (msk(11, 5, 30), msk(11, 6)):
+        clock.at = at
+        await engine.tick()                    # ещё два сбоя — после успеха их два, не четыре
+
+    assert engine.mail.sent == [] and await engine.store.active_pause() is None
+    assert (await _row(pool, ids[1]))["status"] == "planned"
+    assert precall.outcomes == []
+
+
 async def test_delete_failure_keeps_outcome(pool):
     day = await _day(pool, created_at=msk(8))
     first = await _call(pool, day, P1)

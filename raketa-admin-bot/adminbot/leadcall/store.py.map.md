@@ -29,7 +29,7 @@
 | 292 | `PgLeadcallStore.mark_rehearsed` | Порция разобрана в репетиции |
 | 301 | `PgLeadcallStore.fail_day` | Порция не запущена: `failed` и причина |
 | 312 | `PgLeadcallStore.active_call` | Звонок, который ещё идёт |
-| 320 | `PgLeadcallStore.next_planned` | Следующая строка очереди: старшая порция, затем порядок строк |
+| 320 | `PgLeadcallStore.next_planned` | Следующая строка очереди: пробные первыми, затем старшая порция и порядок строк |
 | 328 | `PgLeadcallStore.last_started_at` | Момент последнего начатого звонка — для паузы между звонками |
 | 332 | `PgLeadcallStore.autocall_busy` | Автозвонок сейчас кому-то звонит |
 | 338 | `PgLeadcallStore.start_dialing` | Намерение позвонить — до команды АТС |
