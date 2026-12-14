@@ -65,8 +65,17 @@ CREATE TABLE IF NOT EXISTS adminbot.leadcall_calls (
 
 -- Один звонок на номер за всю кампанию — держит база, а не код. Номер, до
 -- которого день не дошёл (not_reached), остаётся доступен будущим заказам.
-CREATE UNIQUE INDEX IF NOT EXISTS uq_leadcall_calls_phone
-    ON adminbot.leadcall_calls (phone10) WHERE status <> 'not_reached';
+-- Миграция 024 заменяет этот индекс на `uq_leadcall_calls_phone_called` (свои
+-- правила: пробные строки и новые статусы номер не держат). Обёртка обновления
+-- гоняет все миграции на каждом выкате, поэтому после 024 старый индекс здесь
+-- не строится: дубли, которые разрешает 024, уронили бы его построение и выкат.
+DO $$
+BEGIN
+    IF to_regclass('adminbot.uq_leadcall_calls_phone_called') IS NULL THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_leadcall_calls_phone
+            ON adminbot.leadcall_calls (phone10) WHERE status <> 'not_reached';
+    END IF;
+END$$;
 CREATE INDEX IF NOT EXISTS idx_leadcall_calls_day
     ON adminbot.leadcall_calls (day_id, status);
 

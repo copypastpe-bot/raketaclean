@@ -151,3 +151,51 @@ leadcall (store, engine, crm, report) → `58 passed in 5.25s`.
   `9` дней, день вернулся. Удалить 02.01, накатить новую 024: `8` дней.
 - Все миграции через `psql -v ON_ERROR_STOP=1 -q -f` два прохода подряд на чистой схеме: `pass 1 done`,
   `pass 2 done`, дней «не звоним» `9`.
+
+## Круг правок 2
+
+Ревью: `docs/reports/2026-12-14-таблица-обзвона-задача-1-review.md`, Critical 1. На каждом выкате
+`deploy/update.sh` прогоняет все миграции, и 023 строила снова старый `uq_leadcall_calls_phone`.
+Дубли номера, которые разрешает 024, роняли это построение, и выкат вставал. Решение координатора —
+вариант 1.
+
+Что поменял:
+
+- `raketa-admin-bot/migrations/023_leadcall.sql`: создание `uq_leadcall_calls_phone` обёрнуто в блок
+  `DO`. Индекс строится, только если `to_regclass('adminbot.uq_leadcall_calls_phone_called') IS NULL`.
+  Новый индекс не переименован. На базе «до 024» поведение 023 прежнее.
+- `test_migration_024_twice`: перед повторным прогоном всех миграций в базу кладутся дубли номера —
+  `skipped` и обычная `planned` на 9990000001, пробные `done` и `planned` на 9990000002. Проверяется,
+  что повтор проходит без ошибок, все четыре строки на месте, старого индекса нет, новый есть.
+- `test_backfill_december`: проверяет, что после 001–023 старый индекс есть, а после 024 его нет.
+- ТЗ: под задачей 1 `Круг правок: 2` (Minor ревью).
+
+Проверка (реальный вывод):
+
+- Тест до правки 023 был красным и воспроизвёл ошибку ревью:
+  `E   asyncpg.exceptions.UniqueViolationError: could not create unique index "uq_leadcall_calls_phone"`,
+  `1 failed, 15 passed in 1.91s`.
+- После правки:
+  `TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' /Users/evgenijpastusenko/Projects/raketaclean/raketa-admin-bot/.venv/bin/python -m pytest tests/test_leadcall_store.py -q 2>&1 | tail -2`
+  → `16 passed in 2.01s`.
+  Четыре файла leadcall (store, engine, crm, report) → `64 passed in 6.61s`.
+- Проверка через `psql` на локальной базе `127.0.0.1/adminbot_test`, сервер не трогал. Скрипт лежит
+  в рабочей папке сессии, вне git. Каждая миграция идёт через `psql -v ON_ERROR_STOP=1 -q -f`, как в
+  `update.sh`. Порядок проверки:
+  1. Чистая схема, только 001–023: старый индекс строится.
+  2. Чистая схема, все миграции.
+  3. Дубли номера: пробные `done` и `planned` на один номер, `skipped` и обычная `planned` на другой,
+     пробная `done` и обычная `planned` на третий.
+  4. Все миграции ещё два раза.
+
+  Вывод:
+  ```
+  == состояние «до 024»: только 001–023
+  pre024 ok
+  old index: adminbot.uq_leadcall_calls_phone
+  == все миграции, затем дубли номера, затем все ещё раз
+  pass1 ok
+  pass2 ok
+  pass3 ok
+  old index: нет; new index: adminbot.uq_leadcall_calls_phone_called; calls: 6
+  ```

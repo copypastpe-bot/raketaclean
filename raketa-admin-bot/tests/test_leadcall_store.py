@@ -247,9 +247,17 @@ async def test_second_call_same_phone_rejected_by_index(pool):
 
 async def test_migration_024_twice(pool):
     """Обёртка обновления гоняет все миграции на каждом выкате: второй прогон — без
-    ошибок, без дублей дней «не звоним» и без потери строк с новыми статусами."""
+    ошибок, без дублей дней «не звоним» и без потери строк с новыми статусами.
+
+    Дубли номера, которые разрешает 024, а старый индекс 023 не пропустил бы:
+    повторная 023 не должна строить его снова (выкат бы встал)."""
     day_id = await _day(pool, "phones", 1, phones=["9990000001"])
+    probe_day = await _day(pool, "phones", 1,
+                           campaign_id=await _campaign(pool, "Проба", probe=True))
     await _insert_call(pool, day_id, "9990000001", status="skipped", skip_reason="уже звонили")
+    await _insert_call(pool, day_id, "9990000001")
+    await _insert_call(pool, probe_day, "9990000002", status="done", probe=True)
+    await _insert_call(pool, probe_day, "9990000002", probe=True)
 
     async with pool.acquire() as conn:
         for migration in MIGRATIONS:
@@ -257,12 +265,19 @@ async def test_migration_024_twice(pool):
         skip_days = [row["day"] for row in await conn.fetch(
             "SELECT day FROM adminbot.leadcall_skip_days ORDER BY day")]
         campaigns = await conn.fetchval("SELECT count(*) FROM adminbot.leadcall_campaigns")
-        calls = await conn.fetch("SELECT status, skip_reason FROM adminbot.leadcall_calls")
+        calls = await conn.fetch(
+            "SELECT phone10, status, skip_reason FROM adminbot.leadcall_calls ORDER BY id")
+        indexes = await conn.fetch(
+            "SELECT to_regclass('adminbot.uq_leadcall_calls_phone') AS old, "
+            "to_regclass('adminbot.uq_leadcall_calls_phone_called') AS new")
 
     assert skip_days == [date(2026, 12, 31) + timedelta(days=i) for i in range(9)]
     assert skip_days[-1] == date(2027, 1, 8)
-    assert campaigns == 1
-    assert [(c["status"], c["skip_reason"]) for c in calls] == [("skipped", "уже звонили")]
+    assert campaigns == 2
+    assert [tuple(c) for c in calls] == [
+        ("9990000001", "skipped", "уже звонили"), ("9990000001", "planned", None),
+        ("9990000002", "done", None), ("9990000002", "planned", None)]
+    assert (indexes[0]["old"], indexes[0]["new"] is not None) == (None, True)
 
 
 async def test_removed_skip_day_stays_removed(pool):
@@ -284,6 +299,8 @@ async def test_backfill_december(pool):
         for migration in MIGRATIONS:
             if migration.name < "024":
                 await conn.execute(migration.read_text())
+        old_index_before = await conn.fetchval(
+            "SELECT to_regclass('adminbot.uq_leadcall_calls_phone')")
         await conn.executemany(
             "INSERT INTO adminbot.leadcall_days (id, kind, count, label, phones, status) "
             "VALUES ($1, $2, $3, $4, $5, $6)",
@@ -311,6 +328,8 @@ async def test_backfill_december(pool):
         not_null = await conn.fetchval(
             "SELECT attnotnull FROM pg_attribute "
             "WHERE attrelid = 'adminbot.leadcall_days'::regclass AND attname = 'campaign_id'")
+        old_index_after = await conn.fetchval(
+            "SELECT to_regclass('adminbot.uq_leadcall_calls_phone')")
 
     probe_name = "Проба владельца 13.12"
     assert sorted(tuple(c) for c in campaigns) == sorted(
@@ -319,6 +338,7 @@ async def test_backfill_december(pool):
     assert days == {1: l1, 2: probe_name, 3: l1, 4: l2}
     assert probe_calls == {2: True, 3: False, 4: False}
     assert not_null is True
+    assert old_index_before is not None and old_index_after is None   # «до 024» — старый индекс есть
 
 
 async def test_probe_ignores_ban_index(pool):
