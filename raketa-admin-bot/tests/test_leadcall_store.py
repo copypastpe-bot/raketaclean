@@ -23,7 +23,8 @@ from adminbot.leadcall.days import (
     MAIL_LEADCALL_DAY_FAILED, MAIL_LEADCALL_REHEARSAL, LeadcallLoop, process_new_days,
     validate_campaign)
 from adminbot.leadcall.select import Candidate
-from adminbot.leadcall.store import LeadcallCampaign, PgLeadcallStore, load_candidates
+from adminbot.leadcall.store import (
+    LeadcallCampaign, PgLeadcallStore, load_candidates, precall_reason)
 
 TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
 pytestmark = pytest.mark.skipif(not TEST_DB_DSN, reason="TEST_DB_DSN не задан — нужен Postgres")
@@ -76,7 +77,8 @@ async def pool():
                 id            bigint PRIMARY KEY,
                 phone         text,
                 phone_digits  text,
-                client_id     bigint
+                client_id     bigint,
+                created_at    timestamptz NOT NULL DEFAULT now()
             );
             CREATE TABLE public.staff (
                 id     bigint PRIMARY KEY,
@@ -676,6 +678,134 @@ async def test_invalid_campaign_fails_batch(pool, audio_dir, dry_run):
     assert mail.sent == [(
         f"⚠️ Автообзвон «Автообзвон — 3 — клиенты»: заказ №{day_id} не запущен. "
         f"Причина: {reason}.", MAIL_LEADCALL_DAY_FAILED, day_id)]
+
+
+# --- очередь звонков (ТЗ 2026-12-14, задача 3) ---
+
+QUEUED = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+
+
+async def _order(pool, order_id, *, phone=None, digits=None, created_at):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO public.orders (id, phone, phone_digits, created_at) "
+            "VALUES ($1, $2, $3, $4)", order_id, phone, digits, created_at)
+
+
+async def test_precall_reason_reads_bot_tables(pool):
+    """Сотрудник, отказ, «стоп» (и телефон в «имени»), заказ после постановки — по 10 цифрам."""
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO public.staff (id, phone) VALUES (1, '+7 (999) 000-00-01')")
+    await _card(pool, 2, "8 999 000-00-02", opt_out=True)
+    await _card(pool, 3, "+79990000003")                                # карточка без отказа
+    await _lead(pool, 4, "79990000004", stop=True)
+    await _lead(pool, 5, None, name="+7 999 000-00-05", stop=True)      # телефон в поле «имя»
+    await _order(pool, 6, phone="+7 999 000-00-06", created_at=QUEUED + timedelta(minutes=1))
+    await _order(pool, 7, digits="79990000007", created_at=QUEUED + timedelta(hours=2))
+    await _order(pool, 8, digits="79990000008", created_at=QUEUED)    # не позже постановки
+    await _order(pool, 9, phone="89990000009", created_at=QUEUED - timedelta(days=30))
+
+    reasons = {n: await precall_reason(pool, f"999000000{n}", QUEUED) for n in range(1, 10)}
+
+    assert reasons == {1: "staff", 2: "opt_out", 3: None, 4: "stop", 5: "stop",
+                       6: "ordered", 7: "ordered", 8: None, 9: None}
+
+
+async def test_precall_reason_first_match(pool):
+    """Совпало несколько — первая по порядку: сотрудник, отказ, «стоп», заказ."""
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO public.staff (id, phone) VALUES (1, '79990000001')")
+    await _card(pool, 1, "79990000001", opt_out=True)
+    await _card(pool, 2, "79990000002", opt_out=True)
+    await _lead(pool, 2, "79990000002", stop=True)
+    await _lead(pool, 3, "79990000003", stop=True)
+    await _order(pool, 3, digits="79990000003", created_at=QUEUED + timedelta(hours=1))
+
+    assert [await precall_reason(pool, f"999000000{n}", QUEUED) for n in (1, 2, 3)] == [
+        "staff", "opt_out", "stop"]
+
+
+async def test_skip_call_only_planned(pool):
+    store = PgLeadcallStore(pool)
+    day = await _day(pool, "phones", 2)
+    planned = await _insert_call(pool, day, "9990000001")
+    done = await _insert_call(pool, day, "9990000002", status="done")
+
+    await store.skip_call(planned, "ordered")
+    await store.skip_call(done, "ordered")
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT status, skip_reason FROM adminbot.leadcall_calls "
+                                "ORDER BY id")
+    assert [tuple(r) for r in rows] == [("skipped", "ordered"), ("done", None)]
+    assert await store.called_phones() == {"9990000002"}
+
+
+async def test_expire_campaigns_and_remove_stopped(pool):
+    """«Звоним до» прошла → `expired`; снятая кампания → `removed`; трогают только planned."""
+    store = PgLeadcallStore(pool)
+    today = date(2026, 12, 14)
+    live = await _day(pool, "phones", 1, campaign_id=await _campaign(
+        pool, "Сегодня последний день", call_until=today))
+    over = await _day(pool, "phones", 2, campaign_id=await _campaign(
+        pool, "Закончилась вчера", call_until=today - timedelta(days=1)))
+    stopped_id = await _campaign(pool, "Снята", call_until=today - timedelta(days=1))
+    stopped = await _day(pool, "phones", 2, campaign_id=stopped_id)
+    await _insert_call(pool, live, "9990000001")
+    await _insert_call(pool, over, "9990000002")
+    await _insert_call(pool, over, "9990000003", status="done")
+    await _insert_call(pool, stopped, "9990000004")
+    await _insert_call(pool, stopped, "9990000005", status="dialing")
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                           "stopped_at = now() WHERE id = $1", stopped_id)
+
+    assert await store.expire_campaigns(today) == 1                     # снятую — не трогает
+    assert await store.remove_stopped() == 1
+    assert (await store.expire_campaigns(today), await store.remove_stopped()) == (0, 0)
+
+    assert [(c["phone10"], c["status"]) for c in await _calls(pool)] == [
+        ("9990000001", "planned"), ("9990000002", "expired"), ("9990000003", "done"),
+        ("9990000004", "removed"), ("9990000005", "dialing")]
+
+
+async def test_skip_days(pool):
+    store = PgLeadcallStore(pool)
+    assert await store.is_skip_day(date(2026, 12, 31)) is True      # засев миграции 024
+    assert await store.is_skip_day(date(2027, 1, 8)) is True
+    assert await store.is_skip_day(date(2027, 1, 9)) is False
+    assert await store.is_skip_day(date(2026, 12, 14)) is False
+
+
+async def test_pause_once_and_waiting_count(pool):
+    """Пауза одна: вторая не ставится; снята агентом — активной нет. Ждут — planned не снятых."""
+    store = PgLeadcallStore(pool)
+    day = await _day(pool, "phones", 3)
+    stopped_id = await _campaign(pool, "Снята")
+    stopped = await _day(pool, "phones", 1, campaign_id=stopped_id)
+    await _insert_call(pool, day, "9990000001")
+    await _insert_call(pool, day, "9990000002")
+    await _insert_call(pool, day, "9990000003", status="done")
+    await _insert_call(pool, stopped, "9990000004")
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE adminbot.leadcall_campaigns SET status = 'stopped' "
+                           "WHERE id = $1", stopped_id)
+
+    assert await store.active_pause() is None
+    assert await store.pause("АТС три звонка подряд не довела до итога") is True
+    paused_at = await store.active_pause()
+    assert isinstance(paused_at, datetime)
+    assert await store.pause("другая причина") is False
+    assert await store.waiting_count() == 2
+
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE adminbot.leadcall_pauses SET resumed_at = now() "
+                           "WHERE resumed_at IS NULL")
+        reasons = [r["reason"] for r in await conn.fetch(
+            "SELECT reason FROM adminbot.leadcall_pauses ORDER BY id")]
+    assert reasons == ["АТС три звонка подряд не довела до итога"]
+    assert await store.active_pause() is None
+    assert await store.pause("снова") is True
 
 
 # --- цикл ---

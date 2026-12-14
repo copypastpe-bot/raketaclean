@@ -65,6 +65,28 @@ WHERE r.phone10 IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM blocked b WHERE b.phone10 = r.phone10)
 """
 
+# Проверка перед звонком (ТЗ 2026-12-14, задача 3): первая совпавшая причина не звонить.
+# Номер — те же 10 цифр, что у кандидатов; «стоп» лида — по телефону или «имени»,
+# как в `_CANDIDATES_SQL`. Заказ — только созданный после постановки номера в очередь:
+# старый заказ клиента звонку по кампании клиентов не мешает.
+_PRECALL_SQL = f"""
+SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM public.staff s WHERE {_phone10('s.phone')} = $1)
+        THEN 'staff'
+    WHEN EXISTS (SELECT 1 FROM public.clients c
+                 WHERE coalesce(c.promo_opt_out, false) AND {_phone10('c.phone')} = $1)
+        THEN 'opt_out'
+    WHEN EXISTS (SELECT 1 FROM public.leads l
+                 WHERE coalesce(l.promo_stop, false)
+                   AND coalesce({_phone10('l.phone')}, {_phone10('l.name')}) = $1)
+        THEN 'stop'
+    WHEN EXISTS (SELECT 1 FROM public.orders o
+                 WHERE o.created_at > $2
+                   AND ({_phone10('o.phone')} = $1 OR {_phone10('o.phone_digits')} = $1))
+        THEN 'ordered'
+END
+"""
+
 # Столько цифр в «имени» — уже телефон, а не имя (порог проекта).
 _PHONE_LIKE_DIGITS = 7
 
@@ -87,6 +109,16 @@ async def load_candidates(bot_pool: asyncpg.Pool) -> list[Candidate]:
                            name=_clean_name(row["name"]), created_at=row["created_at"],
                            fresh=row["fresh"])
                  for row in rows)
+
+
+async def precall_reason(bot_pool: asyncpg.Pool, phone10: str,
+                         queued_at: datetime) -> Optional[str]:
+    """Почему этому номеру сейчас не звоним: `staff`, `opt_out`, `stop`, `ordered` или None.
+
+    Только чтение `public` через `bot_pool`; `queued_at` — когда номер встал в очередь.
+    """
+    async with bot_pool.acquire() as conn:
+        return await conn.fetchval(_PRECALL_SQL, phone10, queued_at)
 
 
 @dataclass(frozen=True)
@@ -409,6 +441,76 @@ class PgLeadcallStore:
                   AND ($1::timestamptz IS NULL OR d.created_at < $1)
                 """, created_before)
         return int(done.split()[-1])
+
+    # --- очередь: «звоним до», снятие, дни «не звоним», пауза (ТЗ 2026-12-14, задача 3) ---
+
+    async def skip_call(self, call_id: int, reason: str) -> None:
+        """Проверка перед звонком не пустила: `planned` → `skipped` с причиной."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE adminbot.leadcall_calls SET status = 'skipped', skip_reason = $2, "
+                "updated_at = now() WHERE id = $1 AND status = 'planned'", call_id, reason)
+
+    async def expire_campaigns(self, today_msk: date) -> int:
+        """`planned` действующих кампаний, у которых «звоним до» раньше `today_msk`, → `expired`.
+
+        Снятую кампанию не трогает — её строки уходят в `removed` (`remove_stopped`).
+        """
+        async with self.pool.acquire() as conn:
+            done = await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls c
+                SET status = 'expired', updated_at = now()
+                FROM adminbot.leadcall_days d
+                JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id
+                WHERE d.id = c.day_id AND c.status = 'planned'
+                  AND k.status = 'active' AND k.call_until < $1
+                """, today_msk)
+        return int(done.split()[-1])
+
+    async def remove_stopped(self) -> int:
+        """`planned` снятых кампаний → `removed`. Идущий звонок не трогает."""
+        async with self.pool.acquire() as conn:
+            done = await conn.execute(
+                """
+                UPDATE adminbot.leadcall_calls c
+                SET status = 'removed', updated_at = now()
+                FROM adminbot.leadcall_days d
+                JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id
+                WHERE d.id = c.day_id AND c.status = 'planned' AND k.status = 'stopped'
+                """)
+        return int(done.split()[-1])
+
+    async def is_skip_day(self, day: date) -> bool:
+        """День «не звоним» (`adminbot.leadcall_skip_days`, дата по МСК)."""
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM adminbot.leadcall_skip_days WHERE day = $1)", day)
+
+    async def active_pause(self) -> Optional[datetime]:
+        """Момент паузы робота, которую агент ещё не снял; None — паузы нет."""
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT paused_at FROM adminbot.leadcall_pauses WHERE resumed_at IS NULL")
+
+    async def pause(self, reason: str) -> bool:
+        """Поставить паузу всего робота. False — пауза уже стоит (активная — одна)."""
+        async with self.pool.acquire() as conn:
+            done = await conn.execute(
+                "INSERT INTO adminbot.leadcall_pauses (reason) VALUES ($1) "
+                "ON CONFLICT DO NOTHING", reason)
+        return done.endswith(" 1")
+
+    async def waiting_count(self) -> int:
+        """Сколько номеров ждёт звонка: `planned` не снятых кампаний."""
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                """
+                SELECT count(*) FROM adminbot.leadcall_calls c
+                JOIN adminbot.leadcall_days d ON d.id = c.day_id
+                JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id
+                WHERE c.status = 'planned' AND k.status = 'active'
+                """)
 
     # --- amoCRM: сделки и метка (задача 3) ---
 
