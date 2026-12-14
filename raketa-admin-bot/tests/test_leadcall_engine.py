@@ -1018,6 +1018,31 @@ async def test_skip_day_no_calls(pool):
     assert [c["phone11"] for c in fake.created] == ["7" + P1]
 
 
+async def test_skip_day_keeps_queue_untouched(pool):
+    """День «не звоним»: очередь не убирается — строки отмечаются в первый рабочий день
+    и попадают в его итог (уточнение владельца 14.12)."""
+    over = await _day(pool, created_at=msk(8, day=12), campaign_id=await _campaign(
+        pool, "Закончилась вчера", call_until=date(2026, 12, 13)))
+    expired = await _call(pool, over, P1)
+    stopped_id = await _campaign(pool, "Снята")
+    removed = await _call(pool, await _day(pool, created_at=msk(8), campaign_id=stopped_id), P2)
+    await _sql(pool, "UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                     "stopped_at = now() WHERE id = $1", stopped_id)
+    await _sql(pool, "INSERT INTO adminbot.leadcall_skip_days (day, note) "
+                     "VALUES ('2026-12-14', 'тест')")
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    assert [(await _row(pool, i))["status"] for i in (expired, removed)] == ["planned"] * 2
+
+    clock.at = msk(9, day=15)                  # первый рабочий день, до окна звонков
+    await engine.tick()
+    assert [(await _row(pool, i))["status"] for i in (expired, removed)] == [
+        "expired", "removed"]
+    assert fake.created == []
+
+
 # --- проверка перед звонком (ТЗ 2026-12-14, задача 3) ---
 
 async def _order(pool, order_id, *, phone=None, digits=None, created_at):
