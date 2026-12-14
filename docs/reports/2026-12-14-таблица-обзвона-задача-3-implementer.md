@@ -231,3 +231,62 @@ TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e
 только комментарий.
 
 Не трогал: списки карт в `CLAUDE.md` (сделает координатор); вопросы 3 и 4 ревью — у владельца.
+
+## Круг правок 2
+
+По ответам владельца 14.12 на вопросы 3 и 4 ревью (оба — вариант 1), решения координатора; старт
+с `0bbcd35` (сверено `git rev-parse --short HEAD`). Коммит кода — `c4c7ca4`.
+
+Что поменял:
+
+1. Четвёртый стоп-кран (`engine.py`). `_next_to_call`: исключение `precall_reason` (любое) —
+   счётчик `self._precall_failures` +1, в лог с маской, проход возвращает None (строка остаётся
+   `planned`, `started_at` пустой, шлюз не спрашивается, звонка нет); третий проход подряд —
+   `_pause(precall_error_reason(...), call.id)`: та же пауза и письмо `leadcall_paused`, причина
+   `не читается база бота для проверки перед звонком. Ошибка: {тип: текст}` (через `mask_in_text`).
+   Счётчик в памяти, сбрасывается успешной проверкой (с причиной или без) и любой паузой (`_pause`).
+   Порог — тот же `STOP_AFTER_FAILURES = 3`, комментарий у него и шапка модуля дополнены.
+   Тесты: `test_pause_after_three_precall_failures` (три прохода со сбоем → пауза и письмо с этой
+   причиной, строка `planned`, телефон в логе под маской; на паузе проверка не зовётся; после снятия
+   паузы один сбой паузу не ставит), `test_precall_failures_reset_by_success` (сбой, сбой, успех —
+   звонок; затем ещё два сбоя — паузы нет). Подмена `precall_reason` — `FlakyPrecall` через
+   `monkeypatch`.
+2. Проба первой (`store.py`): `next_planned` — `ORDER BY c.probe DESC, d.created_at, c.day_id, c.id`
+   (пробные строки раньше всех, дальше прежний порядок). Пауза и дни «не звоним» проверяются в
+   `_maybe_start` до выбора строки — для пробы как раньше. Тест `test_probe_called_first`: строки
+   обычной порции (8:00), затем пробная порция (9:00) → звонок пробному номеру, обычные `planned`.
+3. `store.py` — строки не сдвинулись (544, `next_planned` на 320); в карте `store.py.map.md`
+   поправлено описание `next_planned` (пробные первыми).
+
+Проверка (интерпретатор основной копии, из `.worktrees/leadcall-table/raketa-admin-bot`):
+
+RED — новые тесты при коде круга 1:
+
+```
+FAILED tests/test_leadcall_engine.py::test_probe_called_first - AssertionErro...
+FAILED tests/test_leadcall_engine.py::test_pause_after_three_precall_failures
+FAILED tests/test_leadcall_engine.py::test_precall_failures_reset_by_success
+3 failed, 37 passed in 5.07s
+```
+
+GREEN:
+
+```
+TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' \
+  /Users/evgenijpastusenko/Projects/raketaclean/raketa-admin-bot/.venv/bin/python -m pytest \
+  tests/test_leadcall_engine.py tests/test_leadcall_store.py -q 2>&1 | tail -3
+80 passed in 7.12s
+```
+
+Полный прогон админ-бота (последний круг задачи):
+
+```
+TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' \
+  /Users/evgenijpastusenko/Projects/raketaclean/raketa-admin-bot/.venv/bin/python -m pytest -q 2>&1 | tail -2
+1540 passed, 9 skipped in 27.27s
+```
+
+1549 = 1544 после первой сдачи + 2 теста круга 1 + 3 теста круга 2; 9 пропусков — прежние
+(`test_carpet_report.py`, «CARPET_FIXTURES_DIR не задан»).
+
+Принял сам: в причине паузы ошибка записана как «тип: текст» — так же, как у шлюза и сбоя создания.
