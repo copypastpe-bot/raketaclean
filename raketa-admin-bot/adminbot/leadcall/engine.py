@@ -56,6 +56,7 @@ HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at м�
 ERROR_NOT_CREATED = "звонок не создан"
 STOP_AFTER_FAILURES = 3               # столько сбоев создания (или шлюза) подряд — пауза робота
 STOP_AFTER_UNKNOWN = 3                # столько «итог неизвестен» подряд — пауза робота
+PRECALL_SKIPS_PER_TICK = 10           # пропусков проверкой за проход; дальше — следующим
 
 # Вид сообщения владельцу (см. tg/outbox.py): робот встал на паузу по стоп-крану (Р-29).
 MAIL_LEADCALL_PAUSED = "leadcall_paused"
@@ -335,8 +336,12 @@ class LeadcallEngine:
         """Следующая строка очереди, которую пропускает проверка перед звонком.
 
         Причина не звонить — строка `skipped` с причиной, и сразу берётся следующая.
-        Пробные строки идут мимо проверки (Р-29).
+        Пробные строки идут мимо проверки (Р-29). После `PRECALL_SKIPS_PER_TICK` пропусков
+        за проход — None: окно 17:58 и автозвонок проверены до цикла, а каждая проверка —
+        запрос к базе бота; остальное — следующим проходом (промежуток между звонками
+        пропуск не тратит).
         """
+        skipped = 0
         while True:
             call = await self.store.next_planned()
             if call is None or call.probe:
@@ -347,3 +352,6 @@ class LeadcallEngine:
             await self.store.skip_call(call.id, reason)
             log.info("Автообзвон: номер %s пропущен перед звонком — %s", mask(call.phone10),
                      reason)
+            skipped += 1
+            if skipped >= PRECALL_SKIPS_PER_TICK:
+                return None

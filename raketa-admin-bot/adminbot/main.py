@@ -819,7 +819,7 @@ def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
                       own_pool, mail, settings)
 
     ticks = [
-        engine.tick,           # заказы дня, затем звонок и его итог (задача 2)
+        engine.tick,           # порции в очередь, «звоним до» и снятие, затем звонок и итог
         crm.tick,              # сделки нажавшим «1» и метка 1000 в amoCRM (задача 3)
         LeadcallReport(own_pool, bot_pool, mail).tick,   # итог дня в 20:05 МСК (задача 6)
     ]

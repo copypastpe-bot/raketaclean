@@ -22,7 +22,8 @@ from adminbot import db
 from adminbot.amo.fields import MOSCOW_TZ
 from adminbot.autocall.pbx import PbxError
 from adminbot.config import Settings
-from adminbot.leadcall.engine import MAIL_LEADCALL_PAUSED, LeadcallEngine
+from adminbot.leadcall.engine import (
+    MAIL_LEADCALL_PAUSED, PRECALL_SKIPS_PER_TICK, LeadcallEngine)
 from adminbot.leadcall.informer import ContactResult, InformerState
 from adminbot.leadcall.store import PgLeadcallStore
 
@@ -998,6 +999,56 @@ async def test_precall_staff_optout_stop(pool):
         "skipped", "skipped", "skipped", "dialing"]
     assert [await _skip_reason(pool, i) for i in ids] == ["staff", "opt_out", "stop", None]
     assert [c["phone11"] for c in fake.created] == ["7" + P4]
+
+
+async def test_precall_skips_limited_per_tick(pool):
+    """За проход — не больше 10 пропусков (решение координатора): остальное — следующим проходом."""
+    assert PRECALL_SKIPS_PER_TICK == 10
+    day = await _day(pool, created_at=msk(8))
+    staff = [f"99900001{n:02d}" for n in range(PRECALL_SKIPS_PER_TICK + 1)]
+    ids = [await _call(pool, day, phone) for phone in staff]
+    await _call(pool, day, P1)
+    for n, phone in enumerate(staff, start=1):
+        await _sql(pool, "INSERT INTO public.staff (id, phone) VALUES ($1, $2)", n, "7" + phone)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    assert [(await _row(pool, i))["status"] for i in ids] == ["skipped"] * 10 + ["planned"]
+    assert fake.created == [] and fake.gateway_asked == 0
+
+    clock.at = msk(11, 0, 30)
+    await engine.tick()                        # 11-й пропущен, следующий звонится
+    assert (await _row(pool, ids[10]))["status"] == "skipped"
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+
+
+async def test_pause_finishes_active_call_without_precall(pool, monkeypatch):
+    """На паузе идущий звонок доводится до итога; новый не начинается, проверка не вызывается."""
+    asked = []
+
+    async def precall(bot_pool, phone10, queued_at):
+        asked.append(phone10)
+        return "staff"
+
+    monkeypatch.setattr("adminbot.leadcall.engine.precall_reason", precall)
+    day = await _day(pool, created_at=msk(8))
+    running = await _call(pool, day, P1, status="dialing", started_at=msk(10, 59))
+    waiting = await _call(pool, day, P2)
+    await PgLeadcallStore(pool).set_informer(running, "inf-old")
+    await _sql(pool, "INSERT INTO adminbot.leadcall_pauses (reason) VALUES ('тест')")
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.finish("inf-old", success=False)
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    row = await _row(pool, running)
+    assert (row["status"], row["outcome"]) == ("done", "no_answer")
+
+    clock.at = msk(11, 5)
+    await engine.tick()
+    assert (await _row(pool, waiting))["status"] == "planned"
+    assert asked == [] and fake.created == [] and fake.gateway_asked == 0
 
 
 async def test_probe_skips_precall(pool):
