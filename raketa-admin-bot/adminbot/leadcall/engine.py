@@ -370,6 +370,8 @@ class LeadcallEngine:
         self._gateway_failures = 0
         self._gateway_failed_at = None
         if not await self.store.start_dialing(call.id, now):
+            log.warning("Автообзвон: звонок №%s на %s не начат — кампания снята или строка "
+                        "уже не в очереди", call.id, mask(call.phone10))
             return
         try:
             informer_id = await self.informer.create(

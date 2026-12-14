@@ -383,6 +383,28 @@ async def test_call_uses_campaign_audio(pool):
         ("7" + P2, str(Path(AUDIO_DIR) / "test-8.wav"))]
 
 
+async def test_start_dialing_refused_logged(pool, caplog):
+    """Кампанию сняли, пока шёл запрос шлюза: звонка нет, в логе — строка и причина."""
+    campaign_id = await _campaign(pool)
+    call = await _call(pool, await _day(pool, created_at=msk(8), campaign_id=campaign_id), P1)
+    fake = FakeInformer()
+    gateway_for = fake.gateway_for
+
+    async def stopped_meanwhile(number):
+        await _sql(pool, "UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                         "stopped_at = now() WHERE id = $1", campaign_id)
+        return await gateway_for(number)
+
+    fake.gateway_for = stopped_meanwhile
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+    await _engine(pool, fake, Clock(msk(11))).tick()
+
+    assert fake.created == [] and (await _row(pool, call))["status"] == "planned"
+    assert (f"звонок №{call} на …0001 не начат — кампания снята или строка уже не в очереди"
+            in caplog.text)
+    assert P1 not in caplog.text
+
+
 # --- итог звонка ---
 
 async def test_unknown_after_10_minutes(pool):
