@@ -901,7 +901,7 @@ async def test_pause_counts_only_after_resume(pool):
 
 
 async def test_pause_not_set_when_queue_count_fails(pool):
-    """Очередь не посчиталась — паузы нет (не бывает паузы без письма); следующий раз — с письмом."""
+    """Очередь не посчиталась — паузы нет (без письма не ставится); следующий раз — с письмом."""
     day = await _day(pool, created_at=msk(8))
     await _call(pool, day, P1)
     engine = _engine(pool, FakeInformer(), Clock(msk(11)))
@@ -1037,7 +1037,7 @@ async def test_precall_old_order_does_not_block(pool):
 
 
 async def test_precall_cleaning_after_queue_skips(pool):
-    """Проведённая уборка после постановки — пропуск `ordered`; до постановки и удалённая — звоним."""
+    """Уборка после постановки — пропуск `ordered`; уборка до постановки и удалённая — звоним."""
     day = await _day(pool, created_at=msk(8))                 # номера встали в очередь в 8:00
     ids = [await _call(pool, day, phone) for phone in (P1, P2)]
     for n, phone in enumerate((P1, P2), start=1):

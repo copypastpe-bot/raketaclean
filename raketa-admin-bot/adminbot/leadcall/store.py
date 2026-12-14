@@ -1,10 +1,10 @@
 """Postgres автообзвона: кандидаты из базы рабочего бота и своё состояние.
 
 Кандидаты (`public.leads`, `public.clients`, `public.orders`, `public.staff`) и проверка
-перед звонком (ещё `public.cleaning_orders`) — только чтение, как всё в схеме `public` (хард-правило проекта), через `bot_pool`.
-Своё состояние — `adminbot.leadcall_campaigns`, `adminbot.leadcall_days`,
-`adminbot.leadcall_calls`, `adminbot.leadcall_skip_days` и `adminbot.leadcall_pauses`
-(миграции 023, 024), через `own_pool`. SQL живёт здесь,
+перед звонком (ещё `public.cleaning_orders`) — только чтение, как всё в схеме `public`
+(хард-правило проекта), через `bot_pool`. Своё состояние — `adminbot.leadcall_campaigns`,
+`adminbot.leadcall_days`, `adminbot.leadcall_calls`, `adminbot.leadcall_skip_days` и
+`adminbot.leadcall_pauses` (миграции 023, 024), через `own_pool`. SQL живёт здесь,
 а не в `db.py`, — тем же приёмом, что `promo_callback/store.py`.
 """
 
