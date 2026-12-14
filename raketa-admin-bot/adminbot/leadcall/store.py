@@ -2,8 +2,9 @@
 
 Кандидаты (`public.leads`, `public.clients`, `public.orders`, `public.staff`) —
 только чтение, как всё в схеме `public` (хард-правило проекта), через `bot_pool`.
-Своё состояние — `adminbot.leadcall_campaigns`, `adminbot.leadcall_days` и
-`adminbot.leadcall_calls` (миграции 023, 024), через `own_pool`. SQL живёт здесь,
+Своё состояние — `adminbot.leadcall_campaigns`, `adminbot.leadcall_days`,
+`adminbot.leadcall_calls`, `adminbot.leadcall_skip_days` и `adminbot.leadcall_pauses`
+(миграции 023, 024), через `own_pool`. SQL живёт здесь,
 а не в `db.py`, — тем же приёмом, что `promo_callback/store.py`.
 """
 
@@ -384,63 +385,37 @@ class PgLeadcallStore:
                 "UPDATE adminbot.leadcall_calls SET status = 'failed', last_error = $2, "
                 "updated_at = now() WHERE id = $1", call_id, error)
 
-    async def failed_in_a_row(self, day_id: int, count: int) -> bool:
-        """Последние `count` начатых звонков заказа — все `failed` (звонок не создан).
+    # Звонки, начатые после снятия последней паузы робота (Р-29): старые сбои не в счёт.
+    _SINCE_RESUME = ("started_at > coalesce((SELECT max(resumed_at) "
+                     "FROM adminbot.leadcall_pauses), '-infinity'::timestamptz)")
+
+    async def failed_in_a_row(self, count: int) -> bool:
+        """Последние `count` начатых звонков всех кампаний — все `failed` (звонок не создан).
 
         `failed` у строки звонка бывает только от сбоя создания автоинформатора.
+        Считаются только звонки после снятия последней паузы.
         """
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT status FROM adminbot.leadcall_calls "
-                "WHERE day_id = $1 AND started_at IS NOT NULL "
-                "ORDER BY started_at DESC, id DESC LIMIT $2", day_id, count)
+                f"WHERE started_at IS NOT NULL AND {self._SINCE_RESUME} "
+                "ORDER BY started_at DESC, id DESC LIMIT $1", count)
         return len(rows) == count and all(row["status"] == "failed" for row in rows)
 
-    async def unknown_in_a_row(self, day_id: int, count: int) -> bool:
-        """Последние `count` завершённых звонков заказа — все с итогом `unknown` (Р-24 (2)).
+    async def unknown_in_a_row(self, count: int) -> bool:
+        """Последние `count` завершённых звонков всех кампаний — все с итогом `unknown` (Р-24 (2)).
 
         Завершённые — `done` и `failed`: сбой создания между ними обнуляет счёт,
         как и любой другой итог. Сбои создания считает `failed_in_a_row` — отдельно.
+        Считаются только звонки после снятия последней паузы.
         """
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT outcome FROM adminbot.leadcall_calls "
-                "WHERE day_id = $1 AND status IN ('done', 'failed') AND started_at IS NOT NULL "
-                "ORDER BY started_at DESC, id DESC LIMIT $2", day_id, count)
+                "WHERE status IN ('done', 'failed') AND started_at IS NOT NULL "
+                f"AND {self._SINCE_RESUME} "
+                "ORDER BY started_at DESC, id DESC LIMIT $1", count)
         return len(rows) == count and all(row["outcome"] == "unknown" for row in rows)
-
-    async def stop_day(self, day_id: int) -> int:
-        """Стоп заказа: его `planned` → `not_reached`, заказ → `stopped` — одной транзакцией.
-
-        По `stopped` итог дня показывает номера заказа отдельной строкой (Р-26 (1)).
-        Возвращает, сколько номеров вернулось.
-        """
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                done = await conn.execute(
-                    "UPDATE adminbot.leadcall_calls SET status = 'not_reached', "
-                    "updated_at = now() WHERE day_id = $1 AND status = 'planned'", day_id)
-                await conn.execute(
-                    "UPDATE adminbot.leadcall_days SET status = 'stopped' WHERE id = $1", day_id)
-        return int(done.split()[-1])
-
-    async def day_label(self, day_id: int) -> str:
-        async with self.pool.acquire() as conn:
-            return await conn.fetchval(
-                "SELECT label FROM adminbot.leadcall_days WHERE id = $1", day_id)
-
-    async def expire_planned(self, created_before: Optional[datetime]) -> int:
-        """`planned` → `not_reached`: заказов дня старше `created_before`, None — все."""
-        async with self.pool.acquire() as conn:
-            done = await conn.execute(
-                """
-                UPDATE adminbot.leadcall_calls c
-                SET status = 'not_reached', updated_at = now()
-                FROM adminbot.leadcall_days d
-                WHERE d.id = c.day_id AND c.status = 'planned'
-                  AND ($1::timestamptz IS NULL OR d.created_at < $1)
-                """, created_before)
-        return int(done.split()[-1])
 
     # --- очередь: «звоним до», снятие, дни «не звоним», пауза (ТЗ 2026-12-14, задача 3) ---
 

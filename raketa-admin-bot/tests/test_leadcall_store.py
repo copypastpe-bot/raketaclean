@@ -808,6 +808,33 @@ async def test_pause_once_and_waiting_count(pool):
     assert await store.pause("снова") is True
 
 
+async def test_in_a_row_all_campaigns_after_resume(pool):
+    """Счёт «подряд» — по всем кампаниям, только звонки, начатые после снятия последней паузы."""
+    store = PgLeadcallStore(pool)
+    first = await _day(pool, "phones", 2)
+    second = await _day(pool, "phones", 2, campaign_id=await _campaign(pool, "Другая"))
+    t0 = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+    await _insert_call(pool, first, "9990000001", status="failed", started_at=t0)
+    await _insert_call(pool, second, "9990000002", status="failed",
+                       started_at=t0 + timedelta(minutes=5))
+    await _insert_call(pool, first, "9990000003", status="failed",
+                       started_at=t0 + timedelta(minutes=10))
+    await _insert_call(pool, second, "9990000004")                       # не начат — не в счёт
+    assert await store.failed_in_a_row(3) is True
+    assert await store.unknown_in_a_row(3) is False
+
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO adminbot.leadcall_pauses (paused_at, reason, resumed_at) "
+                           "VALUES ($1, 'сбой', $2)", t0 + timedelta(minutes=11),
+                           t0 + timedelta(minutes=20))
+    assert await store.failed_in_a_row(3) is False                      # до снятия — не в счёт
+    for n, minutes in ((5, 21), (6, 26), (7, 31)):
+        await _insert_call(pool, first if n % 2 else second, f"999000000{n}", status="done",
+                           outcome="unknown", started_at=t0 + timedelta(minutes=minutes))
+    assert await store.unknown_in_a_row(3) is True
+    assert await store.failed_in_a_row(1) is False
+
+
 # --- цикл ---
 
 async def test_loop_survives_failing_tick():

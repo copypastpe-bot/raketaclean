@@ -1,9 +1,10 @@
-"""Цикл автообзвона: звонок автоинформатором и итог звонка.
+"""Цикл автообзвона: звонок автоинформатором, итог звонка, очередь и пауза робота.
 
-ТЗ 2026-12-12, задача 2. Нужен Postgres: DSN в переменной TEST_DB_DSN, без него
-тесты пропускаются (как test_leadcall_store.py). АТС — подделка `FakeInformer`
-(в сеть не ходит), часы управляемые: «сейчас» задаёт тест. Телефоны выдуманные
-(`7999000000N`).
+ТЗ 2026-12-12, задача 2; ТЗ 2026-12-14 «таблица обзвона», задача 3. Нужен Postgres:
+DSN в переменной TEST_DB_DSN, без него тесты пропускаются (как test_leadcall_store.py).
+АТС — подделка `FakeInformer` (в сеть не ходит), часы управляемые: «сейчас» задаёт тест.
+Проверка перед звонком читает `public.*` — урезанные наброски, как в
+test_leadcall_store.py. Телефоны выдуманные (`7999000000N`).
 """
 
 import asyncio
@@ -11,7 +12,7 @@ import dataclasses
 import logging
 import os
 import random
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import aiohttp
@@ -21,7 +22,7 @@ from adminbot import db
 from adminbot.amo.fields import MOSCOW_TZ
 from adminbot.autocall.pbx import PbxError
 from adminbot.config import Settings
-from adminbot.leadcall.engine import LeadcallEngine
+from adminbot.leadcall.engine import MAIL_LEADCALL_PAUSED, LeadcallEngine
 from adminbot.leadcall.informer import ContactResult, InformerState
 from adminbot.leadcall.store import PgLeadcallStore
 
@@ -40,6 +41,38 @@ def msk(hour, minute=0, second=0, *, day=14):
     return datetime(2026, 12, day, hour, minute, second, tzinfo=MOSCOW_TZ)
 
 
+_BOT_TABLES = ("leads", "clients", "orders", "staff")
+_BOT_SCHEMA = """
+CREATE TABLE public.leads (
+    id          bigint PRIMARY KEY,
+    name        text,
+    phone       text,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    promo_stop  boolean NOT NULL DEFAULT false
+);
+CREATE TABLE public.clients (
+    id             integer PRIMARY KEY,
+    full_name      text,
+    phone          text,
+    status         text NOT NULL DEFAULT 'lead',
+    created_at     timestamptz DEFAULT now(),
+    last_updated   timestamptz DEFAULT now(),
+    promo_opt_out  boolean NOT NULL DEFAULT false
+);
+CREATE TABLE public.orders (
+    id            bigint PRIMARY KEY,
+    phone         text,
+    phone_digits  text,
+    client_id     bigint,
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE public.staff (
+    id     bigint PRIMARY KEY,
+    phone  text
+);
+"""
+
+
 @pytest.fixture
 async def pool():
     pool = await db.create_pool(TEST_DB_DSN, min_size=1, max_size=2)
@@ -47,34 +80,60 @@ async def pool():
         await conn.execute("DROP SCHEMA IF EXISTS adminbot CASCADE")
         for migration in MIGRATIONS:
             await conn.execute(migration.read_text())
+        for table in _BOT_TABLES:
+            await conn.execute(f"DROP TABLE IF EXISTS public.{table}")
+        await conn.execute(_BOT_SCHEMA)
     try:
         yield pool
     finally:
+        async with pool.acquire() as conn:
+            for table in _BOT_TABLES:
+                await conn.execute(f"DROP TABLE IF EXISTS public.{table}")
         await pool.close()
 
 
-# Порция без кампании невозможна (миграция 024): кампания по метке, декабрьское предложение.
-_CAMPAIGN_SQL = (
-    "INSERT INTO adminbot.leadcall_campaigns (name, audio, bonus, bonus_expires_at, call_until) "
-    "VALUES ($1, 'raketa-1000_v3.wav', 1000, '2027-01-15 23:59:59+03', '2026-12-31') "
-    "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id")
+LABEL = "Автообзвон — 1 — лиды"
 
 
-async def _day(pool, *, created_at, status="planned", phones=None):
+# Порция без кампании невозможна (миграция 024): кампания по имени, декабрьское предложение.
+async def _campaign(pool, name=LABEL, *, call_until=date(2026, 12, 31), probe=False):
     async with pool.acquire() as conn:
-        campaign_id = await conn.fetchval(_CAMPAIGN_SQL, "Автообзвон — 1 — лиды")
+        return await conn.fetchval(
+            "INSERT INTO adminbot.leadcall_campaigns "
+            "(name, audio, bonus, bonus_expires_at, call_until, probe) "
+            "VALUES ($1, 'raketa-1000_v3.wav', 1000, '2027-01-15 23:59:59+03', $2, $3) "
+            "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+            name, call_until, probe)
+
+
+async def _day(pool, *, created_at, status="planned", phones=None, campaign_id=None):
+    if campaign_id is None:
+        campaign_id = await _campaign(pool)
+    async with pool.acquire() as conn:
         return await conn.fetchval(
             "INSERT INTO adminbot.leadcall_days "
             "(campaign_id, created_at, kind, count, label, phones, status) "
-            "VALUES ($1, $2, 'phones', 0, 'Автообзвон — 1 — лиды', $3, $4) RETURNING id",
+            "VALUES ($1, $2, 'phones', 0, '', $3, $4) RETURNING id",
             campaign_id, created_at, phones, status)
 
 
-async def _call(pool, day_id, phone10, *, status="planned", started_at=None):
+async def _call(pool, day_id, phone10, *, status="planned", started_at=None, probe=False):
     async with pool.acquire() as conn:
         return await conn.fetchval(
-            "INSERT INTO adminbot.leadcall_calls (day_id, phone10, status, started_at) "
-            "VALUES ($1, $2, $3, $4) RETURNING id", day_id, phone10, status, started_at)
+            "INSERT INTO adminbot.leadcall_calls (day_id, phone10, status, started_at, probe) "
+            "VALUES ($1, $2, $3, $4, $5) RETURNING id", day_id, phone10, status, started_at,
+            probe)
+
+
+async def _sql(pool, query, *args):
+    async with pool.acquire() as conn:
+        await conn.execute(query, *args)
+
+
+async def _skip_reason(pool, call_id):
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT skip_reason FROM adminbot.leadcall_calls WHERE id = $1", call_id)
 
 
 async def _row(pool, call_id):
@@ -222,7 +281,7 @@ async def test_no_call_before_10_and_from_18(pool):
     clock.at = msk(18)
     await engine.tick()
     assert len(fake.created) == 1
-    assert (await _row(pool, second))["status"] == "not_reached"
+    assert (await _row(pool, second))["status"] == "planned"  # не сгорает — ждёт утра
 
 
 async def test_no_new_call_from_17_58(pool):
@@ -234,7 +293,7 @@ async def test_no_new_call_from_17_58(pool):
 
     await engine.tick()
     assert fake.created == []
-    assert (await _row(pool, first))["status"] == "planned"   # гаснет только в 18:00
+    assert (await _row(pool, first))["status"] == "planned"   # ждёт следующего утра
 
     clock.at = msk(17, 57, 59)
     await engine.tick()
@@ -498,13 +557,12 @@ async def test_find_by_name_error_after_15_minutes_fails(pool):
     assert fake.history_calls == [] and fake.created == []
 
 
-# --- сбои создания: стоп дня (Р-22 (1)) и маска ---
+# --- сбои создания: пауза робота (Р-29, уточняет Р-22 (1)) и маска ---
 
-LABEL = "Автообзвон — 1 — лиды"
 P3, P4, P5 = "9990000003", "9990000004", "9990000005"
 
 
-async def test_three_create_failures_stop_day(pool):
+async def test_pause_after_three_failures(pool):
     day = await _day(pool, created_at=msk(8))
     ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
     fake, clock = FakeInformer(), Clock(msk(11))
@@ -523,20 +581,21 @@ async def test_three_create_failures_stop_day(pool):
 
     fake.create_error = PbxError("auto-informers: bad audio")
     clock.at = msk(11, 9)
-    await engine.tick()                        # сбой 3 подряд — стоп дня
+    await engine.tick()                        # сбой 3 подряд — пауза всего робота
 
     assert [(await _row(pool, i))["status"] for i in ids] == [
-        "failed", "failed", "failed", "not_reached", "not_reached"]
+        "failed", "failed", "failed", "planned", "planned"]   # номера со сбоем — «звонили»
     assert engine.mail.sent == [(
-        f"⛔ Автообзвон «{LABEL}» остановлен: АТС три раза подряд не создала звонок. "
-        "Ошибка: PbxError: auto-informers: bad audio. "
-        "Оставшиеся номера (2) вернутся в следующие заказы.",
-        "leadcall_day_stopped", day)]
-    assert await _day_status(pool, day) == "stopped"          # Р-26 (1): строка в итоге дня
+        "⛔ Автообзвон на паузе: АТС три раза подряд не создала звонок. "
+        "Ошибка: PbxError: auto-informers: bad audio. В очереди ждут: 2. "
+        "Снять паузу — скажите агенту.", "leadcall_paused", ids[2])]
+    assert await engine.store.active_pause() is not None
+    assert await _day_status(pool, day) == "planned"
 
     fake.create_error = None
-    clock.at = msk(11, 13, 30)
-    await engine.tick()
+    for at in (msk(11, 13, 30), msk(10, day=15)):
+        clock.at = at
+        await engine.tick()                    # пауза — до слова владельца, и назавтра тоже
     assert fake.created == [] and len(engine.mail.sent) == 1
 
 
@@ -567,8 +626,10 @@ async def test_success_between_failures_resets(pool):
     assert await _day_status(pool, day) == "planned"
 
 
-async def test_failures_of_other_day_not_counted(pool):
-    old = await _day(pool, created_at=msk(8, day=13))
+async def test_failures_count_across_campaigns(pool):
+    """Р-29: счёт «подряд» — по всем кампаниям и порциям, а не по заказу дня."""
+    old = await _day(pool, created_at=msk(8, day=13),
+                     campaign_id=await _campaign(pool, "Другая кампания"))
     await _call(pool, old, P1, status="failed", started_at=msk(17, 0, day=13))
     await _call(pool, old, P2, status="failed", started_at=msk(17, 5, day=13))
     today = await _day(pool, created_at=msk(8))
@@ -582,7 +643,7 @@ async def test_failures_of_other_day_not_counted(pool):
 
     assert (await _row(pool, first))["status"] == "failed"
     assert (await _row(pool, second))["status"] == "planned"
-    assert engine.mail.sent == []
+    assert [kind for _, kind, _ in engine.mail.sent] == [MAIL_LEADCALL_PAUSED]
 
 
 async def test_create_failure_error_masked_in_log_and_db(pool, caplog):
@@ -617,9 +678,9 @@ async def test_no_answer_trace_masked_in_log(pool, caplog):
     assert (await _row(pool, first))["status"] == "dialing"
 
 
-# --- шлюз АТС не получен: стоп заказа без сжигания номеров (Р-22: «сломан ключ») ---
+# --- шлюз АТС не получен: пауза без сжигания номеров (Р-29, уточняет Р-22: «сломан ключ») ---
 
-async def test_three_gateway_failures_stop_day_no_burn(pool, caplog):
+async def test_pause_after_three_gateway_failures(pool, caplog):
     day = await _day(pool, created_at=msk(8))
     ids = [await _call(pool, day, phone) for phone in (P1, P2, P3)]
     fake, clock = FakeInformer(), Clock(msk(11))
@@ -633,24 +694,29 @@ async def test_three_gateway_failures_stop_day_no_burn(pool, caplog):
     assert [(await _row(pool, i))["status"] for i in ids] == ["planned"] * 3
     assert engine.mail.sent == []
     clock.at = msk(11, 9)
-    await engine.tick()                        # сбой 3 подряд — стоп заказа
+    await engine.tick()                        # сбой 3 подряд — пауза робота
 
     rows = [await _row(pool, i) for i in ids]
-    assert [row["status"] for row in rows] == ["not_reached"] * 3
+    assert [row["status"] for row in rows] == ["planned"] * 3
     assert all(row["started_at"] is None for row in rows)
     assert fake.gateway_asked == 3 and fake.created == []
     assert engine.mail.sent == [(
-        f"⛔ Автообзвон «{LABEL}» остановлен: АТС не даёт создать звонок "
-        "(ключ или номер обзвона). Ошибка: PbxError: trunks/get.json: транк …7523 не найден. "
-        "Оставшиеся номера (3) вернутся в следующие заказы.",
-        "leadcall_day_stopped_gateway", day)]
-    assert await _day_status(pool, day) == "stopped"
+        "⛔ Автообзвон на паузе: АТС не даёт создать звонок (ключ или номер обзвона). "
+        "Ошибка: PbxError: trunks/get.json: транк …7523 не найден. В очереди ждут: 3. "
+        "Снять паузу — скажите агенту.", "leadcall_paused", ids[0])]
     assert "9040437523" not in caplog.text
 
     fake.gateway_error = None
     clock.at = msk(11, 13, 30)
-    await engine.tick()
-    assert fake.created == [] and len(engine.mail.sent) == 1
+    await engine.tick()                        # пауза: шлюз не спрашиваем
+    assert fake.gateway_asked == 3 and fake.created == [] and len(engine.mail.sent) == 1
+
+    fake.gateway_error = PbxError("trunks/get.json: сбой")
+    await _sql(pool, "UPDATE adminbot.leadcall_pauses SET resumed_at = $1 "
+                     "WHERE resumed_at IS NULL", msk(11, 14))   # агент снял паузу
+    clock.at = msk(11, 18)
+    await engine.tick()                        # после паузы счёт шлюза с нуля: сбой 1
+    assert fake.gateway_asked == 4 and len(engine.mail.sent) == 1
 
 
 async def test_gateway_failure_waits_gap(pool):
@@ -672,11 +738,11 @@ async def test_gateway_failure_waits_gap(pool):
     await engine.tick()                        # рано
     assert fake.gateway_asked == 2 and engine.mail.sent == []
     clock.at = msk(11, 9)
-    await engine.tick()                        # сбой 3 подряд — стоп заказа
+    await engine.tick()                        # сбой 3 подряд — пауза робота
 
     assert fake.gateway_asked == 3
-    assert [(await _row(pool, i))["status"] for i in ids] == ["not_reached"] * 3
-    assert [kind for _, kind, _ in engine.mail.sent] == ["leadcall_day_stopped_gateway"]
+    assert [(await _row(pool, i))["status"] for i in ids] == ["planned"] * 3
+    assert [kind for _, kind, _ in engine.mail.sent] == [MAIL_LEADCALL_PAUSED]
 
 
 async def test_gateway_success_resets(pool):
@@ -708,9 +774,9 @@ async def test_gateway_success_resets(pool):
     assert await _day_status(pool, day) == "planned"
 
 
-# --- три «неизвестно» подряд: стоп дня (Р-24 (2)) ---
+# --- три «неизвестно» подряд: пауза робота (Р-29, уточняет Р-24 (2)) ---
 
-async def test_three_unknown_stop_day(pool):
+async def test_pause_after_three_unknown(pool):
     day = await _day(pool, created_at=msk(8))
     ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
     fake, clock = FakeInformer(), Clock(msk(11))
@@ -730,15 +796,14 @@ async def test_three_unknown_stop_day(pool):
     clock.at = msk(11, 26, 30)
     await engine.tick()                        # звонок 3
     clock.at = msk(11, 41, 30)
-    await engine.tick()                        # неизвестно 3 подряд — стоп дня
+    await engine.tick()                        # неизвестно 3 подряд — пауза робота
 
     assert [(await _row(pool, i))["status"] for i in ids] == [
-        "done", "done", "done", "not_reached", "not_reached"]
+        "done", "done", "done", "planned", "planned"]
     assert engine.mail.sent == [(
-        f"⛔ Автообзвон «{LABEL}» остановлен: АТС три звонка подряд не довела до итога. "
-        "Оставшиеся номера (2) вернутся в следующие заказы.",
-        "leadcall_day_stopped_unknown", day)]
-    assert await _day_status(pool, day) == "stopped"          # Р-26 (1): строка в итоге дня
+        "⛔ Автообзвон на паузе: АТС три звонка подряд не довела до итога. "
+        "В очереди ждут: 2. Снять паузу — скажите агенту.", "leadcall_paused", ids[2])]
+    assert await _day_status(pool, day) == "planned"
 
     clock.at = msk(11, 46)
     await engine.tick()
@@ -778,36 +843,176 @@ async def test_answered_between_unknown_resets(pool):
     assert engine.mail.sent == []
 
 
-# --- конец дня ---
+async def test_pause_counts_only_after_resume(pool):
+    """Пауза снята агентом: сбои до снятия не считаются, одиночный сбой паузу не ставит."""
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4, P5)]
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.create_error = PbxError("auto-informers: bad audio")
+    engine = _engine(pool, fake, clock)
+    for at in (msk(11), msk(11, 4, 30), msk(11, 9)):
+        clock.at = at
+        await engine.tick()                    # три сбоя подряд — пауза
+    assert len(engine.mail.sent) == 1
 
-async def test_planned_become_not_reached_at_18(pool):
+    await _sql(pool, "UPDATE adminbot.leadcall_pauses SET resumed_at = $1 "
+                     "WHERE resumed_at IS NULL", msk(12))      # агент снял паузу
+    clock.at = msk(12, 0, 30)
+    await engine.tick()                        # сбой после снятия — первый, паузы нет
+    assert (await _row(pool, ids[3]))["status"] == "failed"
+    assert await engine.store.active_pause() is None and len(engine.mail.sent) == 1
+
+    fake.create_error = None
+    clock.at = msk(12, 5)
+    await engine.tick()
+    assert [c["phone11"] for c in fake.created] == ["7" + P5]
+
+
+# --- очередь: не сгорает, «звоним до», снятие, дни «не звоним» (ТЗ 2026-12-14, задача 3) ---
+
+async def test_planned_survive_end_of_day(pool):
+    """Строки planned переживают 18:00 и полночь и звонятся утром."""
     day = await _day(pool, created_at=msk(8))
     first = await _call(pool, day, P1)
-    second = await _call(pool, day, P2)
-    done = await _call(pool, day, "9990000003", status="done", started_at=msk(11))
-    fake, clock = FakeInformer(), Clock(msk(18))
+    fake, clock = FakeInformer(), Clock(msk(18, 5))
+    engine = _engine(pool, fake, clock)
 
-    await _engine(pool, fake, clock).tick()
-
-    assert [(await _row(pool, i))["status"] for i in (first, second, done)] == [
-        "not_reached", "not_reached", "done"]
-    later = await _day(pool, created_at=msk(8, day=15))
-    await _call(pool, later, P1)               # номер снова доступен будущим заказам
-
-
-async def test_planned_of_past_days_become_not_reached(pool):
-    """Служба лежала в 18:00: вчерашние planned гаснут утром, сегодняшние ждут 10:00."""
-    yesterday = await _day(pool, created_at=msk(8, day=13))
-    today = await _day(pool, created_at=msk(8))
-    old = await _call(pool, yesterday, P1)
-    fresh = await _call(pool, today, P2)
-    fake, clock = FakeInformer(), Clock(msk(9))
-
-    await _engine(pool, fake, clock).tick()
-
-    assert (await _row(pool, old))["status"] == "not_reached"
-    assert (await _row(pool, fresh))["status"] == "planned"
+    await engine.tick()
+    assert (await _row(pool, first))["status"] == "planned"
+    clock.at = msk(0, 5, day=15)
+    await engine.tick()
+    assert (await _row(pool, first))["status"] == "planned"
     assert fake.created == []
+
+    clock.at = msk(10, day=15)
+    await engine.tick()
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+    assert (await _row(pool, first))["status"] == "dialing"
+
+
+async def test_campaign_expired_after_call_until(pool):
+    """«Звоним до» вчера — строки `expired`, звонка нет; «звоним до» сегодня — звоним."""
+    over = await _day(pool, created_at=msk(8, day=13), campaign_id=await _campaign(
+        pool, "Закончилась вчера", call_until=date(2026, 12, 13)))
+    old = await _call(pool, over, P1)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    assert (await _row(pool, old))["status"] == "expired"
+    assert fake.created == []
+
+    today = await _day(pool, created_at=msk(9), campaign_id=await _campaign(
+        pool, "Сегодня последний день", call_until=date(2026, 12, 14)))
+    fresh = await _call(pool, today, P2)
+    clock.at = msk(11, 0, 30)
+    await engine.tick()
+    assert [c["phone11"] for c in fake.created] == ["7" + P2]
+    assert (await _row(pool, fresh))["status"] == "dialing"
+
+
+async def test_stopped_campaign_rows_removed(pool):
+    """Кампанию сняли: её planned → `removed`, идущий звонок доводится как обычно."""
+    campaign_id = await _campaign(pool)
+    day = await _day(pool, created_at=msk(8), campaign_id=campaign_id)
+    running = await _call(pool, day, P1, status="dialing", started_at=msk(10, 59))
+    waiting = [await _call(pool, day, phone) for phone in (P2, P3)]
+    await PgLeadcallStore(pool).set_informer(running, "inf-old")
+    await _sql(pool, "UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                     "stopped_at = now() WHERE id = $1", campaign_id)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    fake.finish("inf-old", success=False)
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    assert [(await _row(pool, i))["status"] for i in waiting] == ["removed"] * 2
+    row = await _row(pool, running)
+    assert (row["status"], row["outcome"]) == ("done", "no_answer")
+    clock.at = msk(11, 5)
+    await engine.tick()
+    assert fake.created == []
+
+
+async def test_skip_day_no_calls(pool):
+    """День «не звоним»: новый звонок не начинается, строки ждут следующего дня."""
+    day = await _day(pool, created_at=msk(8))
+    first = await _call(pool, day, P1)
+    await _sql(pool, "INSERT INTO adminbot.leadcall_skip_days (day, note) "
+                     "VALUES ('2026-12-14', 'тест')")
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    assert fake.created == [] and fake.gateway_asked == 0
+    assert (await _row(pool, first))["status"] == "planned"
+
+    clock.at = msk(10, day=15)
+    await engine.tick()
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+
+
+# --- проверка перед звонком (ТЗ 2026-12-14, задача 3) ---
+
+async def _order(pool, order_id, *, phone=None, digits=None, created_at):
+    await _sql(pool, "INSERT INTO public.orders (id, phone, phone_digits, created_at) "
+                     "VALUES ($1, $2, $3, $4)", order_id, phone, digits, created_at)
+
+
+async def test_precall_old_order_does_not_block(pool):
+    """Заказ после постановки в очередь — пропуск `ordered`; старый заказ звонку не мешает.
+
+    Пропуск паузу между звонками не тратит: следующая строка звонится в том же проходе.
+    """
+    day = await _day(pool, created_at=msk(8))                 # номера встали в очередь в 8:00
+    ordered = await _call(pool, day, P1)
+    client = await _call(pool, day, P2)
+    await _order(pool, 1, digits="7" + P1, created_at=msk(9))            # заказал, пока ждал
+    await _order(pool, 2, phone="+7" + P2, created_at=msk(12, day=1))    # заказ до постановки
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    row = await _row(pool, ordered)
+    assert (row["status"], row["started_at"]) == ("skipped", None)
+    assert await _skip_reason(pool, ordered) == "ordered"
+    assert [c["phone11"] for c in fake.created] == ["7" + P2]
+    assert (await _row(pool, client))["status"] == "dialing"
+
+
+async def test_precall_staff_optout_stop(pool):
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3, P4)]
+    await _sql(pool, "INSERT INTO public.staff (id, phone) VALUES (1, $1)", "+7 " + P1)
+    await _sql(pool, "INSERT INTO public.clients (id, phone, status, promo_opt_out) "
+                     "VALUES (2, $1, 'client', true)", "8" + P2)
+    await _sql(pool, "INSERT INTO public.leads (id, name, phone, promo_stop) "
+                     "VALUES (3, $1, NULL, true)", "+7" + P3)          # телефон в поле «имя»
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    assert [(await _row(pool, i))["status"] for i in ids] == [
+        "skipped", "skipped", "skipped", "dialing"]
+    assert [await _skip_reason(pool, i) for i in ids] == ["staff", "opt_out", "stop", None]
+    assert [c["phone11"] for c in fake.created] == ["7" + P4]
+
+
+async def test_probe_skips_precall(pool):
+    """Пробная строка — мимо проверки (Р-29): номер владельца звонится, даже если он сотрудник."""
+    probe_day = await _day(pool, created_at=msk(8), campaign_id=await _campaign(
+        pool, "Проба владельца", probe=True))
+    probe = await _call(pool, probe_day, P1, probe=True)
+    await _sql(pool, "INSERT INTO public.staff (id, phone) VALUES (1, $1)", "7" + P1)
+    await _order(pool, 1, digits="7" + P1, created_at=msk(9))
+    fake, clock = FakeInformer(), Clock(msk(11))
+
+    await _engine(pool, fake, clock).tick()
+
+    assert (await _row(pool, probe))["status"] == "dialing"
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
 
 
 async def test_delete_failure_keeps_outcome(pool):

@@ -1,16 +1,26 @@
-"""Звонок автоинформатором и итог звонка (ТЗ 2026-12-12, задача 2).
+"""Звонок автоинформатором, итог звонка, очередь и пауза робота.
+
+ТЗ 2026-12-12, задача 2; ТЗ 2026-12-14 «таблица обзвона», задача 3.
 
 `LeadcallEngine.tick` — шаг цикла автообзвона (раз в 30 секунд, `days.LeadcallLoop`).
-За проход: разобрать новые заказы дня, погасить номера, до которых день не дошёл,
-довести идущий звонок — а если идущего нет, начать следующий. Звонок один
-за раз: автоинформатор на один номер, не чаще одного в `leadcall_gap_sec`,
-с 10:00 до 17:58 МСК (Р-22 (2)) и только когда автозвонок никому не звонит.
-АТС три раза подряд не создала звонок по заказу — заказ останавливается,
-владельцу сообщение (Р-22 (1)); так же — три сбоя подряд при получении шлюза
-(сломан ключ, нет номера обзвона; попытки — через паузу между звонками), номер
-при этом не тратится. Звонок создан, а FINISH нет 15 минут — перед «неизвестно»
-робот один раз смотрит историю АТС (Р-24 (1)); три «неизвестно» подряд в заказе —
-стоп заказа, как при сбоях создания (Р-24 (2)).
+За проход: разобрать новые порции, убрать из очереди строки кампаний, у которых прошла
+дата «звоним до» (`expired`), и снятых кампаний (`removed`), довести идущий звонок —
+а если идущего нет, начать следующий. Очередь не сгорает: `planned`, до которых
+не дошли к 17:58, ждут следующего утра. Звонок один за раз: автоинформатор на один
+номер, не чаще одного в `leadcall_gap_sec`, с 10:00 до 17:58 МСК (Р-22 (2)), кроме дней
+«не звоним», и только когда автозвонок никому не звонит и робот не на паузе.
+
+Перед звонком (кроме пробных строк) — проверка по базе бота: сотрудник, отказ от
+рассылок, «стоп», заказ после постановки в очередь. Есть причина — строка `skipped`,
+и в том же проходе берётся следующая: пауза между звонками на пропуск не тратится.
+
+Три стоп-крана — пауза всего робота до слова владельца и одно сообщение (Р-29,
+уточняет Р-22 (1) и Р-24 (2)): АТС три раза подряд не создала звонок; три раза подряд
+не дала шлюз (сломан ключ, нет номера обзвона; попытки — через паузу между звонками,
+номер не тратится); три звонка подряд «итог неизвестен» (звонок создан, а FINISH нет
+15 минут — перед «неизвестно» робот один раз смотрит историю АТС, Р-24 (1)). Счёт —
+по всем кампаниям, только звонки после снятия последней паузы. Идущий звонок
+доводится и на паузе.
 
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
@@ -23,7 +33,7 @@ import asyncio
 import logging
 import random
 import traceback
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import aiohttp
@@ -32,28 +42,23 @@ from adminbot.amo.fields import MOSCOW_TZ
 from adminbot.leadcall.days import process_new_days
 from adminbot.leadcall.informer import (
     OUTCOME_NO_ANSWER, OUTCOME_UNKNOWN, STATUS_FINISH, digit_from_history, outcome_for)
-from adminbot.leadcall.store import LeadcallCall
+from adminbot.leadcall.store import LeadcallCall, precall_reason
 from adminbot.phone import mask, mask_in_text
 
 log = logging.getLogger("adminbot.leadcall")
 
 CALL_FROM = time(10, 0)               # МСК: звонки робота — с 10:00
 CALL_LAST_START = time(17, 58)        # МСК: новый звонок — раньше 17:58 (Р-22 (2))
-CALL_UNTIL = time(18, 0)              # МСК: до 18:00; дальше planned → not_reached
 DIALING_TIMEOUT = timedelta(minutes=15)   # от started_at: нет FINISH — история, иначе unknown
 HISTORY_TIMEOUT = timedelta(minutes=10)   # от finished_at: нет записи — итог unknown
 HISTORY_SLACK = timedelta(seconds=60)     # история — с started_at минус минута
 
 ERROR_NOT_CREATED = "звонок не создан"
-STOP_AFTER_FAILURES = 3               # столько сбоев создания (или шлюза) подряд — стоп заказа
-STOP_AFTER_UNKNOWN = 3                # столько «итог неизвестен» подряд — стоп заказа
+STOP_AFTER_FAILURES = 3               # столько сбоев создания (или шлюза) подряд — пауза робота
+STOP_AFTER_UNKNOWN = 3                # столько «итог неизвестен» подряд — пауза робота
 
-# Виды сообщений владельцу (см. tg/outbox.py): заказ дня остановлен сбоями
-# создания (Р-22), звонками, которые АТС не довела до итога (Р-24), и сбоями
-# получения шлюза — сломан ключ или нет номера обзвона (Р-22).
-MAIL_LEADCALL_DAY_STOPPED = "leadcall_day_stopped"
-MAIL_LEADCALL_DAY_STOPPED_UNKNOWN = "leadcall_day_stopped_unknown"
-MAIL_LEADCALL_DAY_STOPPED_GATEWAY = "leadcall_day_stopped_gateway"
+# Вид сообщения владельцу (см. tg/outbox.py): робот встал на паузу по стоп-крану (Р-29).
+MAIL_LEADCALL_PAUSED = "leadcall_paused"
 
 # АТС не ответила на создание (таймаут, обрыв, 5xx — `call_api` бросает
 # ClientResponseError): автоинформатор мог появиться. Ответила ошибкой
@@ -66,24 +71,24 @@ def informer_name(call_id: int) -> str:
     return f"Автообзвон {call_id}"
 
 
-def day_stopped_text(label: str, error: str, left: int) -> str:
-    """Сообщение владельцу о стопе заказа: метка, последняя ошибка, сколько номеров вернулось."""
-    return (f"⛔ Автообзвон «{label}» остановлен: АТС три раза подряд не создала звонок. "
-            f"Ошибка: {mask_in_text(error)}. "
-            f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
+def not_created_reason(error: str) -> str:
+    """Причина паузы: АТС три раза подряд не создала звонок (Р-22 (1))."""
+    return f"АТС три раза подряд не создала звонок. Ошибка: {mask_in_text(error)}"
 
 
-def day_stopped_unknown_text(label: str, left: int) -> str:
-    """Сообщение владельцу о стопе заказа после трёх «итог неизвестен» подряд (Р-24 (2))."""
-    return (f"⛔ Автообзвон «{label}» остановлен: АТС три звонка подряд не довела до итога. "
-            f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
+UNKNOWN_REASON = "АТС три звонка подряд не довела до итога"   # Р-24 (2)
 
 
-def day_stopped_gateway_text(label: str, error: str, left: int) -> str:
-    """Сообщение владельцу о стопе заказа: АТС три раза подряд не дала шлюз (Р-22)."""
-    return (f"⛔ Автообзвон «{label}» остановлен: АТС не даёт создать звонок "
-            f"(ключ или номер обзвона). Ошибка: {mask_in_text(error)}. "
-            f"Оставшиеся номера ({left}) вернутся в следующие заказы.")
+def gateway_reason(error: str) -> str:
+    """Причина паузы: АТС три раза подряд не дала шлюз — ключ или номер обзвона (Р-22)."""
+    return (f"АТС не даёт создать звонок (ключ или номер обзвона). "
+            f"Ошибка: {mask_in_text(error)}")
+
+
+def paused_text(reason: str, waiting: int) -> str:
+    """Сообщение владельцу о паузе робота: причина и сколько номеров ждёт в очереди."""
+    return (f"⛔ Автообзвон на паузе: {reason}. В очереди ждут: {waiting}. "
+            "Снять паузу — скажите агенту.")
 
 
 def _utc_now() -> datetime:
@@ -108,18 +113,19 @@ class LeadcallEngine:
         self.bot_pool = bot_pool
         self.rng = rng if rng is not None else random.Random()
         self.now = now
-        # Сбои шлюза подряд по заказу дня и момент последнего сбоя: строк звонка
+        # Сбои шлюза подряд (один общий счёт) и момент последнего сбоя: строк звонка
         # они не пишут, поэтому — в памяти (перезапуск обнуляет). Сбой — попытка
-        # звонка: следующая не раньше `leadcall_gap_sec` от него. Успех шлюза
-        # обнуляет счёт заказа и момент.
-        self._gateway_failures: dict[int, int] = {}
+        # звонка: следующая не раньше `leadcall_gap_sec` от него. Успех шлюза обнуляет
+        # счёт и момент, пауза робота — счёт.
+        self._gateway_failures = 0
         self._gateway_failed_at: Optional[datetime] = None
 
     async def tick(self) -> None:
-        await process_new_days(self.store, self.bot_pool, self.mail, self.settings, self.rng)
         now = self.now()
+        await process_new_days(self.store, self.bot_pool, self.mail, self.settings, self.rng,
+                               now=now)
         msk = now.astimezone(MOSCOW_TZ)
-        await self._expire_planned(msk)
+        await self._tidy_queue(msk.date())
 
         active = await self.store.active_call()
         if active is not None:
@@ -130,17 +136,25 @@ class LeadcallEngine:
             return
         await self._maybe_start(now, msk)
 
-    # --- конец дня ---
+    # --- очередь ---
 
-    async def _expire_planned(self, msk: datetime) -> None:
-        """С 18:00 — все planned; раньше — planned заказов прошлых дней (заказ живёт день)."""
-        if msk.time() >= CALL_UNTIL:
-            created_before = None
-        else:
-            created_before = msk.replace(hour=0, minute=0, second=0, microsecond=0)
-        expired = await self.store.expire_planned(created_before)
+    async def _tidy_queue(self, today_msk: date) -> None:
+        """Убрать из очереди строки, которым звонить уже не надо: «звоним до» прошла, снята."""
+        expired = await self.store.expire_campaigns(today_msk)
         if expired:
-            log.info("Автообзвон: %s номеров не успели обзвонить — not_reached", expired)
+            log.info("Автообзвон: %s номеров — кампания закончилась (expired)", expired)
+        removed = await self.store.remove_stopped()
+        if removed:
+            log.info("Автообзвон: %s номеров снятых кампаний — removed", removed)
+
+    async def _pause(self, reason: str, ref: int) -> None:
+        """Стоп-кран: пауза всего робота и одно сообщение владельцу; пауза уже есть — молча."""
+        self._gateway_failures = 0
+        if not await self.store.pause(reason):
+            return
+        waiting = await self.store.waiting_count()
+        log.error("Автообзвон на паузе: %s. В очереди ждут: %s", reason, waiting)
+        await self.mail.send(paused_text(reason, waiting), kind=MAIL_LEADCALL_PAUSED, ref=ref)
 
     # --- идущий звонок ---
 
@@ -230,56 +244,36 @@ class LeadcallEngine:
                 log.error("Автообзвон: звонок №%s — автоинформатор не удалён\n%s", call.id,
                           _trace(exc))
         if outcome == OUTCOME_UNKNOWN:
-            await self._stop_after_unknown(call)
+            await self._pause_after_unknown(call)
 
-    async def _stop_after_unknown(self, call: LeadcallCall) -> None:
-        """Р-24 (2): третий «итог неизвестен» подряд в заказе — стоп заказа, как Р-22.
+    async def _pause_after_unknown(self, call: LeadcallCall) -> None:
+        """Р-24 (2): третий «итог неизвестен» подряд — пауза робота (Р-29).
 
         Счёт — из базы; сбои создания считаются отдельно (`_fail_create`).
         """
-        if not await self.store.unknown_in_a_row(call.day_id, STOP_AFTER_UNKNOWN):
-            return
-        left = await self.store.stop_day(call.day_id)
-        label = await self.store.day_label(call.day_id)
-        log.error("Автообзвон: заказ дня №%s остановлен — АТС %s звонка подряд не довела "
-                  "до итога, номеров вернулось %s", call.day_id, STOP_AFTER_UNKNOWN, left)
-        await self.mail.send(day_stopped_unknown_text(label, left),
-                             kind=MAIL_LEADCALL_DAY_STOPPED_UNKNOWN, ref=call.day_id)
+        if await self.store.unknown_in_a_row(STOP_AFTER_UNKNOWN):
+            await self._pause(UNKNOWN_REASON, call.id)
 
     async def _fail_create(self, call: LeadcallCall, error: str) -> None:
-        """Звонок не создан: строка `failed`; третий такой подряд в заказе — стоп заказа.
+        """Звонок не создан: строка `failed` (номер — «звонили»); третий такой подряд — пауза.
 
-        Счёт — из базы (переживает перезапуск): последние начатые строки заказа.
-        Оставшиеся `planned` заказа → `not_reached`, номера доступны будущим заказам.
+        Счёт — из базы (переживает перезапуск): последние начатые строки всех кампаний
+        после снятия последней паузы.
         """
         await self.store.fail_call(call.id, error)
-        if not await self.store.failed_in_a_row(call.day_id, STOP_AFTER_FAILURES):
-            return
-        left = await self.store.stop_day(call.day_id)
-        label = await self.store.day_label(call.day_id)
-        log.error("Автообзвон: заказ дня №%s остановлен — АТС %s раза подряд не создала "
-                  "звонок, номеров вернулось %s", call.day_id, STOP_AFTER_FAILURES, left)
-        await self.mail.send(day_stopped_text(label, error, left),
-                             kind=MAIL_LEADCALL_DAY_STOPPED, ref=call.day_id)
+        if await self.store.failed_in_a_row(STOP_AFTER_FAILURES):
+            await self._pause(not_created_reason(error), call.id)
 
     async def _gateway_failed(self, call: LeadcallCall, exc: Exception) -> None:
         """Шлюз не получен (сломан ключ, нет номера обзвона, сеть): номер остаётся `planned`.
 
-        Третий сбой подряд по заказу — стоп заказа тем же путём, что Р-22.
+        Третий сбой подряд — пауза робота тем же путём, что Р-22.
         """
-        failures = self._gateway_failures.get(call.day_id, 0) + 1
-        self._gateway_failures[call.day_id] = failures
-        log.error("Автообзвон: заказ дня №%s — шлюз АТС не получен, сбой %s подряд\n%s",
-                  call.day_id, failures, _trace(exc))
-        if failures < STOP_AFTER_FAILURES:
-            return
-        self._gateway_failures.pop(call.day_id, None)
-        left = await self.store.stop_day(call.day_id)
-        label = await self.store.day_label(call.day_id)
-        log.error("Автообзвон: заказ дня №%s остановлен — АТС %s раза подряд не дала шлюз, "
-                  "номеров вернулось %s", call.day_id, STOP_AFTER_FAILURES, left)
-        await self.mail.send(day_stopped_gateway_text(label, f"{type(exc).__name__}: {exc}", left),
-                             kind=MAIL_LEADCALL_DAY_STOPPED_GATEWAY, ref=call.day_id)
+        self._gateway_failures += 1
+        log.error("Автообзвон: шлюз АТС не получен, сбой %s подряд\n%s",
+                  self._gateway_failures, _trace(exc))
+        if self._gateway_failures >= STOP_AFTER_FAILURES:
+            await self._pause(gateway_reason(f"{type(exc).__name__}: {exc}"), call.id)
 
     # --- новый звонок ---
 
@@ -289,6 +283,10 @@ class LeadcallEngine:
             return
         if not (CALL_FROM <= msk.time() < CALL_LAST_START):
             return
+        if await self.store.is_skip_day(msk.date()):
+            return
+        if await self.store.active_pause() is not None:
+            return
         last = await self.store.last_started_at()
         if last is not None and (now - last).total_seconds() < settings.leadcall_gap_sec:
             return
@@ -297,19 +295,19 @@ class LeadcallEngine:
             return
         if await self.store.autocall_busy():
             return
-        call = await self.store.next_planned()
+        call = await self._next_to_call()
         if call is None:
             return
 
         # Шлюз — до намерения: его сбой не сжигает номер, попытка повторится через
-        # паузу между звонками; третий сбой подряд — стоп заказа (`_gateway_failed`).
+        # паузу между звонками; третий сбой подряд — пауза робота (`_gateway_failed`).
         try:
             gateway = await self.informer.gateway_for(settings.leadcall_trunk_number)
         except Exception as exc:                       # noqa: BLE001 — ключ, шлюз, сеть
             self._gateway_failed_at = now
             await self._gateway_failed(call, exc)
             return
-        self._gateway_failures.pop(call.day_id, None)
+        self._gateway_failures = 0
         self._gateway_failed_at = None
         if not await self.store.start_dialing(call.id, now):
             return
@@ -332,3 +330,20 @@ class LeadcallEngine:
         await self.store.set_informer(call.id, informer_id)
         log.info("Автообзвон: звонок №%s на %s — автоинформатор создан", call.id,
                  mask(call.phone10))
+
+    async def _next_to_call(self) -> Optional[LeadcallCall]:
+        """Следующая строка очереди, которую пропускает проверка перед звонком.
+
+        Причина не звонить — строка `skipped` с причиной, и сразу берётся следующая.
+        Пробные строки идут мимо проверки (Р-29).
+        """
+        while True:
+            call = await self.store.next_planned()
+            if call is None or call.probe:
+                return call
+            reason = await precall_reason(self.bot_pool, call.phone10, call.queued_at)
+            if reason is None:
+                return call
+            await self.store.skip_call(call.id, reason)
+            log.info("Автообзвон: номер %s пропущен перед звонком — %s", mask(call.phone10),
+                     reason)
