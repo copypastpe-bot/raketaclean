@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Optional
@@ -39,6 +40,8 @@ DEFAULT_GCAL_KEY_FILE = "~/.gcal.json"
 # Автообзвон лидов (ТЗ 2026-12-12): запись владельца на сервере и номер, с
 # которого звонит робот, — …7523 «Сарафан» (Р-19).
 DEFAULT_LEADCALL_AUDIO_PATH = "/opt/raketa-admin-bot/audio/raketa-1000_v3.wav"
+# Папка записей кампаний (ТЗ 2026-12-14): в кампании — только имя файла.
+DEFAULT_LEADCALL_AUDIO_DIR = "/opt/raketa-admin-bot/audio"
 DEFAULT_LEADCALL_TRUNK_NUMBER = "79040437523"
 
 # Какую «Услугу» ставить в сделке, если поле пустое (решение владельца №7).
@@ -115,6 +118,12 @@ def _int(name: str, default: int) -> int:
         return int(raw.strip())
     except ValueError as exc:
         raise RuntimeError(f"Переменная {name} должна быть целым числом, получено: {raw!r}") from exc
+
+
+def _phone10(name: str) -> str:
+    """Телефон из 10 цифр; что угодно другое — пусто."""
+    raw = os.environ.get(name, "").strip()
+    return raw if re.fullmatch(r"[0-9]{10}", raw) else ""
 
 
 def _date(name: str, default: date) -> date:
@@ -251,6 +260,9 @@ class Settings:
     leadcall_audio_path: str = DEFAULT_LEADCALL_AUDIO_PATH
     leadcall_trunk_number: str = DEFAULT_LEADCALL_TRUNK_NUMBER
     leadcall_gap_sec: int = 270
+    # Номер владельца для пробных кампаний — 10 цифр; пусто — проба не запускается.
+    leadcall_probe_phone: str = ""
+    leadcall_audio_dir: str = DEFAULT_LEADCALL_AUDIO_DIR
 
     # Мастер заказа → вид работ для поля «Услуга»
     service_by_master: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_SERVICE_BY_MASTER))
@@ -385,6 +397,9 @@ class Settings:
             leadcall_trunk_number=(os.environ.get("LEADCALL_TRUNK_NUMBER", "").strip()
                                    or DEFAULT_LEADCALL_TRUNK_NUMBER),
             leadcall_gap_sec=_int("LEADCALL_GAP_SEC", 270),
+            leadcall_probe_phone=_phone10("LEADCALL_PROBE_PHONE"),
+            leadcall_audio_dir=(os.environ.get("LEADCALL_AUDIO_DIR", "").strip()
+                                or DEFAULT_LEADCALL_AUDIO_DIR),
             service_by_master=_service_by_master("SERVICE_BY_MASTER",
                                                  DEFAULT_SERVICE_BY_MASTER),
             heartbeat_enabled=_flag("HEARTBEAT_ENABLED", False),
