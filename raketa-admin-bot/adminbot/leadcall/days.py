@@ -18,11 +18,14 @@ import logging
 import random
 import re
 import traceback
-from typing import Any, Awaitable, Callable, Iterable, Optional
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
+from adminbot.amo.fields import MOSCOW_TZ
 from adminbot.leadcall.select import (
     KIND_PHONES, SOURCE_MANUAL, Candidate, pick)
-from adminbot.leadcall.store import LeadcallDay, load_candidates
+from adminbot.leadcall.store import LeadcallCampaign, LeadcallDay, load_candidates
 from adminbot.phone import for_owner, mask, mask_in_text
 
 log = logging.getLogger("adminbot.leadcall")
@@ -35,6 +38,47 @@ MAIL_LEADCALL_DAY_FAILED = "leadcall_day_failed"
 POLL_INTERVAL_SEC = 30
 _REHEARSAL_SHOWN = 5
 _PHONE10 = re.compile(r"[0-9]{10}")
+
+# Предохранитель кампании (Р-29). Предел бонусов меняется только словом владельца.
+MAX_BONUS = 1000
+MAX_EXPIRY_DAYS = 92                  # «3 месяца» от сегодняшней даты МСК
+
+def _ddmmyyyy(day: date) -> str:
+    return day.strftime("%d.%m.%Y")
+
+def validate_campaign(campaign: LeadcallCampaign, *, kind: str,
+                      phones: Optional[Sequence[str]], now: datetime, audio_dir: Path,
+                      probe_phone: str) -> Optional[str]:
+    """Можно ли ставить порцию этой кампании в очередь: None или причина отказа.
+
+    Проверки по порядку: снята; бонусы; срок бонусов; «звоним до»; файл записи;
+    проба — только заказ `phones` на номер владельца. Даты — по МСК.
+    """
+    today = now.astimezone(MOSCOW_TZ).date()
+    expires = campaign.bonus_expires_at.astimezone(MOSCOW_TZ).date()
+    if campaign.status != "active":
+        return "кампания снята"
+    if campaign.bonus > MAX_BONUS:
+        return f"бонусов {campaign.bonus} — больше предела {MAX_BONUS}"
+    if campaign.bonus < 1:
+        return f"бонусов {campaign.bonus} — меньше 1"
+    if campaign.bonus_expires_at <= now:
+        return f"срок бонусов {_ddmmyyyy(expires)} уже прошёл"
+    if expires > today + timedelta(days=MAX_EXPIRY_DAYS):
+        return f"срок бонусов {_ddmmyyyy(expires)} дальше чем через 3 месяца"
+    if campaign.call_until < today:
+        return f"дата «звоним до» {_ddmmyyyy(campaign.call_until)} уже прошла"
+    if campaign.call_until > expires:
+        return (f"«звоним до» {_ddmmyyyy(campaign.call_until)} позже срока бонусов "
+                f"{_ddmmyyyy(expires)}")
+    if not (audio_dir / campaign.audio).is_file():
+        return f"нет файла записи {campaign.audio}"
+    if campaign.probe:
+        if not probe_phone:
+            return "не задан номер владельца для пробы (LEADCALL_PROBE_PHONE)"
+        if kind != KIND_PHONES or set(phones or ()) != {probe_phone}:
+            return "в пробной кампании номер не владельца"
+    return None
 
 
 def rehearsal_text(day: LeadcallDay, plan: list[Candidate], fresh_phones: set[str]) -> str:

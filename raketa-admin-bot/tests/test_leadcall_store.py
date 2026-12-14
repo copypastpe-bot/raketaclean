@@ -20,9 +20,10 @@ import pytest
 from adminbot import db
 from adminbot.config import Settings
 from adminbot.leadcall.days import (
-    MAIL_LEADCALL_DAY_FAILED, MAIL_LEADCALL_REHEARSAL, LeadcallLoop, process_new_days)
+    MAIL_LEADCALL_DAY_FAILED, MAIL_LEADCALL_REHEARSAL, LeadcallLoop, process_new_days,
+    validate_campaign)
 from adminbot.leadcall.select import Candidate
-from adminbot.leadcall.store import PgLeadcallStore, load_candidates
+from adminbot.leadcall.store import LeadcallCampaign, PgLeadcallStore, load_candidates
 
 TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
 pytestmark = pytest.mark.skipif(not TEST_DB_DSN, reason="TEST_DB_DSN не задан — нужен Postgres")
@@ -399,6 +400,69 @@ async def test_store_reads_campaign(pool):
     crm = await store.next_queued_deal()
     assert (crm.id, crm.label, crm.bonus, crm.bonus_expires_at) == (
         call_id, "Автообзвон — 3 — клиенты", DEC_BONUS, DEC_EXPIRES)
+
+
+# --- предохранитель кампании (ТЗ 2026-12-14, задача 2) ---
+
+MSK = timezone(timedelta(hours=3))
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=MSK)
+OWNER = "9990000001"                                                    # номер владельца для пробы
+
+
+@pytest.fixture
+def audio_dir(tmp_path):
+    """Папка записей с декабрьской записью."""
+    (tmp_path / DEC_AUDIO).write_bytes(b"RIFF")
+    return tmp_path
+
+
+def _offer(**changes):
+    """Декабрьское предложение; `changes` — что в нём сломать."""
+    fields = dict(id=1, name="Автообзвон — 1 — лиды", audio=DEC_AUDIO, bonus=DEC_BONUS,
+                  bonus_expires_at=DEC_EXPIRES, call_until=DEC_CALL_UNTIL, probe=False,
+                  status="active")
+    fields.update(changes)
+    return LeadcallCampaign(**fields)
+
+
+def _validate(campaign, audio_dir, *, kind="phones", phones=("9990000002",), probe_phone=OWNER):
+    return validate_campaign(campaign, kind=kind, phones=phones, now=NOW, audio_dir=audio_dir,
+                             probe_phone=probe_phone)
+
+
+def test_validate_december_offer_passes(audio_dir):
+    assert _validate(_offer(), audio_dir) is None                       # 1000 бонусов — проходит
+    assert _validate(_offer(), audio_dir, kind="fresh", phones=None) is None
+    assert _validate(_offer(probe=True), audio_dir, phones=(OWNER, OWNER)) is None
+    # 92 дня от 14.12.2026 — 16.03.2027: последний день срока, который ещё проходит.
+    assert _validate(_offer(bonus_expires_at=datetime(2027, 3, 16, 23, 59, 59, tzinfo=MSK)),
+                     audio_dir) is None
+
+
+@pytest.mark.parametrize("changes, call, reason", [
+    pytest.param(dict(status="stopped", bonus=1001), {}, "кампания снята", id="stopped"),
+    pytest.param(dict(bonus=1001), {}, "бонусов 1001 — больше предела 1000", id="bonus_over"),
+    pytest.param(dict(bonus=0), {}, "бонусов 0 — меньше 1", id="bonus_under"),
+    pytest.param(dict(bonus_expires_at=NOW - timedelta(minutes=1)), {},
+                 "срок бонусов 14.12.2026 уже прошёл", id="expiry_past"),
+    pytest.param(dict(bonus_expires_at=datetime(2027, 3, 17, 0, 0, tzinfo=MSK)), {},
+                 "срок бонусов 17.03.2027 дальше чем через 3 месяца", id="expiry_too_far"),
+    pytest.param(dict(call_until=date(2026, 12, 13)), {},
+                 "дата «звоним до» 13.12.2026 уже прошла", id="call_until_past"),
+    pytest.param(dict(call_until=date(2027, 1, 16)), {},
+                 "«звоним до» 16.01.2027 позже срока бонусов 15.01.2027",
+                 id="call_until_after_expiry"),
+    pytest.param(dict(audio="нет.wav"), {}, "нет файла записи нет.wav", id="no_audio"),
+    pytest.param(dict(probe=True), dict(phones=(OWNER,), probe_phone=""),
+                 "не задан номер владельца для пробы (LEADCALL_PROBE_PHONE)",
+                 id="probe_no_owner"),
+    pytest.param(dict(probe=True), dict(phones=(OWNER, "9990000002")),
+                 "в пробной кампании номер не владельца", id="probe_other_phone"),
+    pytest.param(dict(probe=True), dict(kind="fresh", phones=None),
+                 "в пробной кампании номер не владельца", id="probe_not_phones"),
+])
+def test_validate_rejects(audio_dir, changes, call, reason):
+    assert _validate(_offer(**changes), audio_dir, **call) == reason
 
 
 # --- заказ дня ---
