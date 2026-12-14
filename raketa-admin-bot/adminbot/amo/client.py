@@ -462,7 +462,7 @@ class AmoClient:
                                        value: int) -> Intent:
         """Записать число в поле контакта; старое значение заменяется.
 
-        Автообзвон пишет так 1000 в «Бонусные баллы» (ТЗ 2026-12-12, задача 3).
+        Автообзвон пишет так число бонусов кампании в «Бонусные баллы» (ТЗ 2026-12-12, задача 3).
         """
         body = {"custom_fields_values": [{"field_id": field_id, "values": [{"value": value}]}]}
         intent = Intent(action="set_contact_number_field", entity="contact",
