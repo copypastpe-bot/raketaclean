@@ -107,7 +107,7 @@ async def _card(pool, client_id, phone, *, status="lead", opt_out=False, created
             "VALUES ($1, $2, $3, $4, $5)", client_id, phone, status, opt_out, created_at)
 
 
-async def _campaign(pool, name, *, probe=False):
+async def _campaign(pool, name, *, probe=False, expires=DEC_EXPIRES, call_until=DEC_CALL_UNTIL):
     """Кампания с декабрьским предложением; та же по имени — её номер."""
     async with pool.acquire() as conn:
         return await conn.fetchval(
@@ -115,17 +115,18 @@ async def _campaign(pool, name, *, probe=False):
             "(name, audio, bonus, bonus_expires_at, call_until, probe) "
             "VALUES ($1, $2, $3, $4, $5, $6) "
             "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
-            name, DEC_AUDIO, DEC_BONUS, DEC_EXPIRES, DEC_CALL_UNTIL, probe)
+            name, DEC_AUDIO, DEC_BONUS, expires, call_until, probe)
 
 
 async def _day(pool, kind, count, *, label="Автообзвон — 1 — лиды", phones=None,
-               campaign_id=None):
+               campaign_id=None, status="new"):
     if campaign_id is None:
         campaign_id = await _campaign(pool, label)
     async with pool.acquire() as conn:
         return await conn.fetchval(
-            "INSERT INTO adminbot.leadcall_days (campaign_id, kind, count, label, phones) "
-            "VALUES ($1, $2, $3, $4, $5) RETURNING id", campaign_id, kind, count, label, phones)
+            "INSERT INTO adminbot.leadcall_days (campaign_id, kind, count, label, phones, status) "
+            "VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            campaign_id, kind, count, label, phones, status)
 
 
 async def _insert_call(pool, day_id, phone10, *, status="planned", probe=False, **fields):
@@ -141,22 +142,23 @@ async def _insert_call(pool, day_id, phone10, *, status="planned", probe=False, 
 async def _day_row(pool, day_id):
     async with pool.acquire() as conn:
         return await conn.fetchrow(
-            "SELECT status, planned_count, last_error, processed_at "
+            "SELECT status, planned_count, skipped_count, last_error, processed_at "
             "FROM adminbot.leadcall_days WHERE id = $1", day_id)
 
 
 async def _calls(pool, day_id=None):
     async with pool.acquire() as conn:
         return await conn.fetch(
-            "SELECT day_id, phone10, source, lead_id, client_id, lead_name, status "
+            "SELECT day_id, phone10, source, lead_id, client_id, lead_name, status, probe "
             "FROM adminbot.leadcall_calls WHERE $1::bigint IS NULL OR day_id = $1 ORDER BY id",
             day_id)
 
 
-def _settings(*, dry_run):
+def _settings(audio_dir, *, dry_run, probe_phone=""):
     return Settings(tg_token="t", owner_tg_id=1, bot_db_dsn="x", own_db_dsn="x",
                     amo_base_url="https://amo.example", amo_token="t",
-                    leadcall_enabled=True, leadcall_dry_run=dry_run)
+                    leadcall_enabled=True, leadcall_dry_run=dry_run,
+                    leadcall_audio_dir=str(audio_dir), leadcall_probe_phone=probe_phone)
 
 
 class FakeMail:
@@ -229,10 +231,10 @@ async def test_second_call_same_phone_rejected_by_index(pool):
     store = PgLeadcallStore(pool)
     first = await _day(pool, "fresh", 1)
     second = await _day(pool, "fresh", 1)
-    await store.plan_day(first, [_manual("9990000001")])
+    await store.plan_day(first, [_manual("9990000001")], skipped_count=0, probe=False)
 
     with pytest.raises(asyncpg.UniqueViolationError):
-        await store.plan_day(second, [_manual("9990000001")])
+        await store.plan_day(second, [_manual("9990000001")], skipped_count=0, probe=False)
 
     assert await store.called_phones() == {"9990000001"}
     assert (await _day_row(pool, second))["status"] == "new"            # откатилось целиком
@@ -240,7 +242,7 @@ async def test_second_call_same_phone_rejected_by_index(pool):
     async with pool.acquire() as conn:                                  # день не дошёл до номера
         await conn.execute("UPDATE adminbot.leadcall_calls SET status = 'not_reached'")
     assert await store.called_phones() == set()
-    await store.plan_day(second, [_manual("9990000001")])
+    await store.plan_day(second, [_manual("9990000001")], skipped_count=0, probe=False)
     assert len(await _calls(pool, second)) == 1
 
 
@@ -467,7 +469,7 @@ def test_validate_rejects(audio_dir, changes, call, reason):
 
 # --- заказ дня ---
 
-async def test_rehearsal_writes_no_calls(pool):
+async def test_rehearsal_writes_no_calls(pool, audio_dir):
     await _lead(pool, 1, "79990000001", created_at=FRESH)
     await _lead(pool, 2, "79990000002", created_at=FRESHER)
     await _lead(pool, 3, "79990000003", created_at=OLD)
@@ -475,7 +477,8 @@ async def test_rehearsal_writes_no_calls(pool):
     mail = FakeMail()
 
     handled = await process_new_days(PgLeadcallStore(pool), pool, mail,
-                                     _settings(dry_run=True), random.Random(1))
+                                     _settings(audio_dir, dry_run=True), random.Random(1),
+                                     now=NOW)
 
     assert handled == 1
     assert await _calls(pool) == []
@@ -487,17 +490,19 @@ async def test_rehearsal_writes_no_calls(pool):
         "(2 свежих, 0 старых). Первые 5: +79990000002, +79990000001.",
         MAIL_LEADCALL_REHEARSAL, day_id)]
     assert await process_new_days(PgLeadcallStore(pool), pool, mail,
-                                  _settings(dry_run=True), random.Random(1)) == 0
+                                  _settings(audio_dir, dry_run=True), random.Random(1),
+                                  now=NOW) == 0
 
 
-async def test_phones_day_plans_exact_list(pool):
+async def test_phones_day_plans_exact_list(pool, audio_dir):
     await _lead(pool, 1, "79990000001")
     await _lead(pool, 2, "79990000002")
     day_id = await _day(pool, "phones", 2, phones=["9990000005", "9990000002"])
     mail = FakeMail()
 
     handled = await process_new_days(PgLeadcallStore(pool), pool, mail,
-                                     _settings(dry_run=False), random.Random(1))
+                                     _settings(audio_dir, dry_run=False), random.Random(1),
+                                     now=NOW)
 
     assert handled == 1
     calls = await _calls(pool, day_id)
@@ -508,34 +513,42 @@ async def test_phones_day_plans_exact_list(pool):
     assert mail.sent == []
 
 
-async def test_fresh_day_plans_without_already_called(pool):
+async def test_fresh_day_plans_without_already_called(pool, audio_dir):
     await _lead(pool, 1, "79990000001", name="Ирина", created_at=FRESHER)
     await _lead(pool, 2, "79990000002", created_at=FRESH)
     await _lead(pool, 3, "79990000003", created_at=OLD)
     store = PgLeadcallStore(pool)
-    await store.plan_day(await _day(pool, "phones", 1, phones=["9990000001"]),
-                         [_manual("9990000001")])
+    await store.plan_day(await _day(pool, "phones", 1, phones=["9990000001"], status="planned"),
+                         [_manual("9990000001")], skipped_count=0, probe=False)
     day_id = await _day(pool, "fresh", 5)
 
-    await process_new_days(store, pool, FakeMail(), _settings(dry_run=False), random.Random(1))
+    await process_new_days(store, pool, FakeMail(), _settings(audio_dir, dry_run=False),
+                           random.Random(1), now=NOW)
 
     calls = await _calls(pool, day_id)
     assert [(c["phone10"], c["source"], c["lead_id"]) for c in calls] == [
         ("9990000002", "leads", 2)]
 
 
-async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool, caplog):
+class _StaleCalledStore(PgLeadcallStore):
+    """Снимок «звонили» устарел: повтор номера ловит уже уникальный индекс."""
+
+    async def called_phones(self):
+        return set()
+
+
+async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool, caplog, audio_dir):
     """Сбой разбора — failed с текстом, строк нет; следующий заказ разбирается."""
-    store = PgLeadcallStore(pool)
-    await store.plan_day(await _day(pool, "phones", 1, phones=["9990000001"]),
-                         [_manual("9990000001")])
+    store = _StaleCalledStore(pool)
+    await store.plan_day(await _day(pool, "phones", 1, phones=["9990000001"], status="planned"),
+                         [_manual("9990000001")], skipped_count=0, probe=False)
     broken = await _day(pool, "phones", 2, phones=["9990000002", "9990000001"])
     bad_format = await _day(pool, "phones", 1, phones=["+79990000003"])
     good = await _day(pool, "phones", 1, phones=["9990000004"])
     mail = FakeMail()
 
-    handled = await process_new_days(store, pool, mail, _settings(dry_run=False),
-                                     random.Random(1))
+    handled = await process_new_days(store, pool, mail, _settings(audio_dir, dry_run=False),
+                                     random.Random(1), now=NOW)
 
     assert handled == 3
     # Р-26 (2): по каждому неразобранному заказу — одно сообщение владельцу сразу,
@@ -557,20 +570,100 @@ async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool, caplog):
     assert (await _day_row(pool, good))["status"] == "planned"
 
 
-async def test_phones_rehearsal_counts_fresh_and_old(pool):
+async def test_phones_rehearsal_counts_fresh_and_old(pool, audio_dir):
     await _lead(pool, 1, "79990000001", created_at=FRESH)
     await _lead(pool, 2, "79990000002", created_at=OLD)
     await _day(pool, "phones", 3, label="Проба", phones=["9990000001", "9990000002",
                                                          "9990000009"])
     mail = FakeMail()
 
-    await process_new_days(PgLeadcallStore(pool), pool, mail, _settings(dry_run=True),
-                           random.Random(1))
+    await process_new_days(PgLeadcallStore(pool), pool, mail, _settings(audio_dir, dry_run=True),
+                           random.Random(1), now=NOW)
 
     assert mail.sent[0][0] == (
         "🧪 Репетиция автообзвона «Проба»: в списке 3 номеров (1 свежих, 2 старых). "
         "Первые 5: +79990000001, +79990000002, +79990000009.")
     assert await _calls(pool) == []
+
+
+async def test_phones_batch_skips_called(pool, audio_dir):
+    """Уже звонённые (в другой кампании) и дубли внутри порции — пропуск, порция не падает;
+    порядок номеров — как в порции. Порция, где пропущены все, — тоже `planned`."""
+    other = await _day(pool, "phones", 2, label="Автообзвон — 2 — клиенты", status="planned")
+    await _insert_call(pool, other, "9990000002", status="done")
+    await _insert_call(pool, other, "9990000004", status="done")
+    day_id = await _day(pool, "phones", 5, phones=["9990000003", "9990000002", "9990000001",
+                                                   "9990000003", "9990000004"])
+    all_called = await _day(pool, "phones", 2, phones=["9990000004", "9990000001"])
+    mail = FakeMail()
+
+    handled = await process_new_days(PgLeadcallStore(pool), pool, mail,
+                                     _settings(audio_dir, dry_run=False), random.Random(1),
+                                     now=NOW)
+
+    assert handled == 2
+    calls = await _calls(pool, day_id)
+    assert [(c["phone10"], c["status"], c["probe"]) for c in calls] == [
+        ("9990000003", "planned", False), ("9990000001", "planned", False)]
+    row = await _day_row(pool, day_id)
+    assert (row["status"], row["planned_count"], row["skipped_count"]) == ("planned", 2, 3)
+    row = await _day_row(pool, all_called)
+    assert (row["status"], row["planned_count"], row["skipped_count"]) == ("planned", 0, 2)
+    assert await _calls(pool, all_called) == []
+    assert mail.sent == []
+
+
+async def test_probe_ignores_ban_batch(pool, audio_dir):
+    """Часть 2 (порция): номер владельца «звонили» в обычной кампании — пробная порция
+    на него ставится; пробная порция с чужим номером — не запущена."""
+    store = PgLeadcallStore(pool)
+    ordinary = await _day(pool, "phones", 1, phones=[OWNER], status="planned")
+    await _insert_call(pool, ordinary, OWNER, status="done")
+    probe_campaign = await _campaign(pool, "Проба", probe=True)
+    probe_day = await _day(pool, "phones", 1, phones=[OWNER], campaign_id=probe_campaign)
+    stranger = await _day(pool, "phones", 1, phones=["9990000002"], campaign_id=probe_campaign)
+    mail = FakeMail()
+
+    await process_new_days(store, pool, mail,
+                           _settings(audio_dir, dry_run=False, probe_phone=OWNER),
+                           random.Random(1), now=NOW)
+
+    calls = await _calls(pool, probe_day)
+    assert [(c["phone10"], c["status"], c["probe"]) for c in calls] == [(OWNER, "planned", True)]
+    row = await _day_row(pool, probe_day)
+    assert (row["status"], row["planned_count"], row["skipped_count"]) == ("planned", 1, 0)
+    row = await _day_row(pool, stranger)
+    assert (row["status"], row["last_error"]) == (
+        "failed", "в пробной кампании номер не владельца")
+    assert await _calls(pool, stranger) == []
+    assert mail.sent == [(                                   # название кампании, а не метка
+        f"⚠️ Автообзвон «Проба»: заказ №{stranger} не запущен. "
+        "Причина: в пробной кампании номер не владельца.", MAIL_LEADCALL_DAY_FAILED, stranger)]
+    assert await store.called_phones() == {OWNER}          # пробная строка номер не держит
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["live", "rehearsal"])
+async def test_invalid_campaign_fails_batch(pool, audio_dir, dry_run):
+    """Срок бонусов прошёл — порция `failed`, причина в `last_error`, строк нет, одно
+    сообщение владельцу; в репетиции — так же."""
+    campaign_id = await _campaign(pool, "Автообзвон — 3 — клиенты",
+                                  expires=datetime(2026, 12, 13, 23, 59, 59, tzinfo=MSK),
+                                  call_until=date(2026, 12, 13))
+    day_id = await _day(pool, "phones", 1, phones=["9990000001"], campaign_id=campaign_id)
+    mail = FakeMail()
+
+    handled = await process_new_days(PgLeadcallStore(pool), pool, mail,
+                                     _settings(audio_dir, dry_run=dry_run), random.Random(1),
+                                     now=NOW)
+
+    reason = "срок бонусов 13.12.2026 уже прошёл"
+    assert handled == 1
+    row = await _day_row(pool, day_id)
+    assert (row["status"], row["last_error"]) == ("failed", reason)
+    assert await _calls(pool, day_id) == []
+    assert mail.sent == [(
+        f"⚠️ Автообзвон «Автообзвон — 3 — клиенты»: заказ №{day_id} не запущен. "
+        f"Причина: {reason}.", MAIL_LEADCALL_DAY_FAILED, day_id)]
 
 
 # --- цикл ---

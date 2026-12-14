@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import dataclasses
 import logging
 import os
 import random
@@ -339,11 +340,13 @@ async def test_dialing_without_informer_not_found_fails(pool):
     assert fake.created == []
 
 
-async def test_pressed_1_queues_deal(pool):
+async def test_pressed_1_queues_deal(pool, tmp_path):
     """Заказ дня разбирается в том же проходе, звонок, «1» в истории → сделка в очередь."""
+    (tmp_path / "raketa-1000_v3.wav").write_bytes(b"RIFF")   # запись кампании есть
     await _day(pool, created_at=msk(8), status="new", phones=[P1])
     fake, clock = FakeInformer(), Clock(msk(11))
     engine = _engine(pool, fake, clock)
+    engine.settings = dataclasses.replace(engine.settings, leadcall_audio_dir=str(tmp_path))
 
     await engine.tick()
     [call_id] = await _call_ids(pool)

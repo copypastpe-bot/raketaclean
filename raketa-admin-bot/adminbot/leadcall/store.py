@@ -229,11 +229,13 @@ class PgLeadcallStore:
                 "WHERE status = ANY($1::text[]) AND NOT probe", list(CALLED_STATUSES))
         return {row["phone10"] for row in rows}
 
-    async def plan_day(self, day_id: int, calls: Sequence[Candidate]) -> None:
-        """Записать строки звонков и отметить заказ `planned` — одной транзакцией.
+    async def plan_day(self, day_id: int, calls: Sequence[Candidate], *, skipped_count: int,
+                       probe: bool) -> None:
+        """Записать строки звонков и отметить порцию `planned` — одной транзакцией.
 
-        Номер, которому уже звонили, роняет всю запись (уникальный индекс):
-        заказ остаётся `new`, строк звонков нет.
+        `skipped_count` — сколько номеров порции не поставлено (уже звонили, дубли);
+        `probe` — строки пробной кампании. Номер, которому уже звонили, роняет всю
+        запись (уникальный индекс): порция остаётся `new`, строк звонков нет.
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -241,18 +243,18 @@ class PgLeadcallStore:
                     await conn.executemany(
                         """
                         INSERT INTO adminbot.leadcall_calls
-                            (day_id, phone10, source, lead_id, client_id, lead_name)
-                        VALUES ($1, $2, $3, $4, $5, $6)
+                            (day_id, phone10, source, lead_id, client_id, lead_name, probe)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7)
                         """,
-                        [(day_id, c.phone10, c.source, c.lead_id, c.client_id, c.name)
+                        [(day_id, c.phone10, c.source, c.lead_id, c.client_id, c.name, probe)
                          for c in calls])
                 await conn.execute(
                     """
                     UPDATE adminbot.leadcall_days
-                    SET status = 'planned', planned_count = $2, last_error = NULL,
-                        processed_at = now()
+                    SET status = 'planned', planned_count = $2, skipped_count = $3,
+                        last_error = NULL, processed_at = now()
                     WHERE id = $1
-                    """, day_id, len(calls))
+                    """, day_id, len(calls), skipped_count)
 
     async def mark_rehearsed(self, day_id: int, planned_count: int) -> None:
         async with self.pool.acquire() as conn:

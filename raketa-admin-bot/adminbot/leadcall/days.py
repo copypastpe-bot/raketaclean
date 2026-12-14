@@ -7,6 +7,11 @@
 сбой — `failed` с текстом в `last_error`, без строк звонков и с одним сообщением
 владельцу (Р-26 (2)); сбой одного заказа не мешает разбирать следующие.
 
+Порция кампании (ТЗ 2026-12-14, задача 2): сначала предохранитель кампании
+(`validate_campaign`) — причина отказа уходит в `last_error` и владельцу. В порции
+`phones` дубль ставится один раз, а номер, которому уже звонили, пропускается
+(у пробной кампании — не пропускается); сколько пропущено — `skipped_count`.
+
 `LeadcallLoop` — единственный цикл автообзвона: раз в 30 секунд по очереди
 зовёт свои шаги. Шаги вешаются в `main._build_leadcall` по строке на шаг.
 """
@@ -18,7 +23,7 @@ import logging
 import random
 import re
 import traceback
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
@@ -43,8 +48,10 @@ _PHONE10 = re.compile(r"[0-9]{10}")
 MAX_BONUS = 1000
 MAX_EXPIRY_DAYS = 92                  # «3 месяца» от сегодняшней даты МСК
 
+
 def _ddmmyyyy(day: date) -> str:
     return day.strftime("%d.%m.%Y")
+
 
 def validate_campaign(campaign: LeadcallCampaign, *, kind: str,
                       phones: Optional[Sequence[str]], now: datetime, audio_dir: Path,
@@ -90,12 +97,17 @@ def rehearsal_text(day: LeadcallDay, plan: list[Candidate], fresh_phones: set[st
 
 
 def day_failed_text(day: LeadcallDay, error: str) -> str:
-    """Заказ дня не разобрался (Р-26 (2)): причина — тот же текст, что в `last_error`."""
-    return f"⚠️ Автообзвон «{day.label}»: заказ №{day.id} не запущен. Причина: {error}."
+    """Порция не запущена (Р-26 (2)): причина — тот же текст, что в `last_error`."""
+    return (f"⚠️ Автообзвон «{day.campaign.name}»: заказ №{day.id} не запущен. "
+            f"Причина: {error}.")
 
 
-def _manual_plan(day: LeadcallDay) -> list[Candidate]:
-    """Заказ `phones`: ровно номера из списка, без отбора."""
+def _manual_plan(day: LeadcallDay, excluded: set[str]) -> tuple[list[Candidate], int]:
+    """Заказ `phones`: номера из списка в его порядке, без отбора.
+
+    Дубль внутри порции ставится один раз, номер из `excluded` — пропуск.
+    Возвращает план и сколько номеров порции пропущено.
+    """
     phones = day.phones or ()
     if not phones:
         raise ValueError("в заказе phones нет номеров")
@@ -103,41 +115,66 @@ def _manual_plan(day: LeadcallDay) -> list[Candidate]:
     if bad:
         raise ValueError("в заказе phones номера не из 10 цифр: "
                          + ", ".join(mask(phone) for phone in bad))
-    return [Candidate(phone10=phone, source=SOURCE_MANUAL, lead_id=None, client_id=None,
-                      name=None, created_at=day.created_at, fresh=False)
-            for phone in phones]
+    plan: list[Candidate] = []
+    seen: set[str] = set()
+    for phone in phones:
+        if phone in seen or phone in excluded:
+            continue
+        seen.add(phone)
+        plan.append(Candidate(phone10=phone, source=SOURCE_MANUAL, lead_id=None,
+                              client_id=None, name=None, created_at=day.created_at,
+                              fresh=False))
+    return plan, len(phones) - len(plan)
 
 
 async def process_new_days(store: Any, bot_pool: Any, mail: Any, settings: Any,
-                           rng: random.Random) -> int:
-    """Разобрать новые заказы дня. Возвращает, сколько разобрано (с неудачными)."""
+                           rng: random.Random, *, now: Optional[datetime] = None) -> int:
+    """Разобрать новые порции. Возвращает, сколько разобрано (с неудачными).
+
+    Сначала предохранитель кампании, и в репетиции тоже: причина — порция `failed`
+    и одно сообщение владельцу. `now` — момент для проверки сроков, по умолчанию сейчас.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
     days = await store.new_days()
     candidates: Optional[list[Candidate]] = None
     handled = 0
     for day in days:
+        error: Optional[str] = None
         try:
-            if candidates is None and (settings.leadcall_dry_run or day.kind != KIND_PHONES):
-                candidates = await load_candidates(bot_pool)
-            if day.kind == KIND_PHONES:
-                plan = _manual_plan(day)
+            error = validate_campaign(day.campaign, kind=day.kind, phones=day.phones, now=now,
+                                      audio_dir=Path(settings.leadcall_audio_dir),
+                                      probe_phone=settings.leadcall_probe_phone)
+            if error is not None:
+                log.warning("Автообзвон: заказ дня №%s не запущен: %s", day.id, error)
             else:
-                plan = pick(candidates, excluded=await store.called_phones(),
-                            kind=day.kind, count=day.count, rng=rng)
-            if settings.leadcall_dry_run:
-                fresh_phones = {c.phone10 for c in candidates if c.fresh}
-                await store.mark_rehearsed(day.id, len(plan))
-                await mail.send(rehearsal_text(day, plan, fresh_phones),
-                                kind=MAIL_LEADCALL_REHEARSAL, ref=day.id)
-                log.info("Автообзвон: репетиция заказа дня №%s — %s номеров",
-                         day.id, len(plan))
-            else:
-                await store.plan_day(day.id, plan)
-                log.info("Автообзвон: заказ дня №%s разобран — %s номеров",
-                         day.id, len(plan))
+                if candidates is None and (settings.leadcall_dry_run
+                                           or day.kind != KIND_PHONES):
+                    candidates = await load_candidates(bot_pool)
+                skipped = 0
+                if day.kind == KIND_PHONES:
+                    excluded = set() if day.campaign.probe else await store.called_phones()
+                    plan, skipped = _manual_plan(day, excluded)
+                else:
+                    plan = pick(candidates, excluded=await store.called_phones(),
+                                kind=day.kind, count=day.count, rng=rng)
+                if settings.leadcall_dry_run:
+                    fresh_phones = {c.phone10 for c in candidates if c.fresh}
+                    await store.mark_rehearsed(day.id, len(plan))
+                    await mail.send(rehearsal_text(day, plan, fresh_phones),
+                                    kind=MAIL_LEADCALL_REHEARSAL, ref=day.id)
+                    log.info("Автообзвон: репетиция заказа дня №%s — %s номеров",
+                             day.id, len(plan))
+                else:
+                    await store.plan_day(day.id, plan, skipped_count=skipped,
+                                         probe=day.campaign.probe)
+                    log.info("Автообзвон: заказ дня №%s разобран — %s номеров, пропущено %s",
+                             day.id, len(plan), skipped)
         except Exception as exc:                       # noqa: BLE001 — любой сбой разбора
             log.error("Автообзвон: заказ дня №%s не разобран\n%s", day.id,
                       mask_in_text("".join(traceback.format_exception(exc))))
             error = mask_in_text(f"{type(exc).__name__}: {exc}")
+        if error is not None:
             await store.fail_day(day.id, error)
             await mail.send(day_failed_text(day, error), kind=MAIL_LEADCALL_DAY_FAILED,
                             ref=day.id)
