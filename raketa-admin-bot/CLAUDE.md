@@ -49,6 +49,7 @@ Files longer than 500 lines and their function maps:
 - `adminbot/tg/cards.py` (690 lines) -> `adminbot/tg/cards.py.map.md`
 - `adminbot/autocall/engine.py` (672 lines) -> `adminbot/autocall/engine.py.map.md`
 - `adminbot/autocall/pbx.py` (584 lines) -> `adminbot/autocall/pbx.py.map.md`
+- `adminbot/leadcall/store.py` (560 lines) -> `adminbot/leadcall/store.py.map.md`
 
 ## Current Focus
 
