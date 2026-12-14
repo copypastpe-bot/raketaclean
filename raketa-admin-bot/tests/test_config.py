@@ -353,3 +353,19 @@ def test_feedback_tasks_env_overrides(monkeypatch):
 
     assert s.feedback_tasks_enabled is True
     assert s.feedback_tasks_dry_run is False
+
+
+def test_leadcall_probe_phone_accepts_11_digits(monkeypatch):
+    """Номер владельца для пробы: 10 цифр или 11 с 7/8 (и +7) — к 10 цифрам; иначе пусто."""
+    _minimal_env(monkeypatch)
+    cases = {"9990000001": "9990000001", "79990000001": "9990000001",
+             "89990000001": "9990000001", "+79990000001": "9990000001",
+             " +79990000001 ": "9990000001", "": "", "+89990000001": "",
+             "69990000001": "", "999000000": "", "799900000012": "",
+             "+7 999 000-00-01": ""}
+    got = {}
+    for raw in cases:
+        monkeypatch.setenv("LEADCALL_PROBE_PHONE", raw)
+        got[raw] = Settings.from_env().leadcall_probe_phone
+
+    assert got == cases

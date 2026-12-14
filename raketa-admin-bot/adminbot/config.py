@@ -120,9 +120,10 @@ def _int(name: str, default: int) -> int:
 
 
 def _phone10(name: str) -> str:
-    """Телефон из 10 цифр; что угодно другое — пусто."""
+    """Телефон из 10 цифр; 11 цифр с 7 или 8 (и +7…) — к 10 цифрам; что угодно другое — пусто."""
     raw = os.environ.get(name, "").strip()
-    return raw if re.fullmatch(r"[0-9]{10}", raw) else ""
+    found = re.fullmatch(r"(?:\+7|[78])?([0-9]{10})", raw)
+    return found.group(1) if found else ""
 
 
 def _date(name: str, default: date) -> date:
