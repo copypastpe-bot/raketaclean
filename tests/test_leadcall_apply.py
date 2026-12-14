@@ -3,16 +3,17 @@
 Админ-бот звонит лидам и пишет итог звонка в `adminbot.leadcall_calls`; в схему
 `public` ему писать нельзя. Рабочий бот раз в минуту читает итоги и пишет то, что
 админ-боту нельзя: нажал «1» — карточка клиента (новая — со статусом `lead`)
-и 1000 бонусов `lead_autocall` до 15.01; нажал «2» — «стоп» лиду из таблицы `leads`,
-карточку не метим (Р-20 (1), (4)). Сделанное — строка `leadcall_applied`
+и бонусы `lead_autocall` — число и срок из кампании порции; нажал «2» — «стоп» лиду
+из таблицы `leads`, карточку не метим (Р-20 (1), (4)). Сделанное — строка `leadcall_applied`
 в той же транзакции: повтор прохода ничего не удваивает
-(ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`, задача 4).
+(ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`, задача 4; бонусы и срок из кампании —
+ТЗ `docs/plans/2026-12-14-таблица-обзвона.md`, задача 6).
 
 Живая база, как в tests/test_bonus_manual.py: DSN в TEST_DB_DSN, без него тесты
 пропускаются. Таблицы рабочего бота — урезанные копии боевых в своей схеме,
 `leadcall_applied` — файлом миграции; таблицы админ-бота заменены таблицами с теми же
-колонками в своей схеме (`bot.LEADCALL_CALLS_SOURCE`, `bot.LEADCALL_DAYS_SOURCE`
-подменяются). Телефоны выдуманные.
+колонками в своей схеме (`bot.LEADCALL_CALLS_SOURCE`, `bot.LEADCALL_DAYS_SOURCE`,
+`bot.LEADCALL_CAMPAIGNS_SOURCE` подменяются). Телефоны выдуманные.
 """
 
 import json
@@ -26,7 +27,7 @@ import asyncpg
 
 import bot
 import loyalty.leadcall as leadcall
-from loyalty.leadcall import LEADCALL_BONUS_EXPIRES_AT, apply_leadcall_bonus
+from loyalty.leadcall import apply_leadcall_bonus
 
 TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "app" / "migrations"
@@ -34,6 +35,10 @@ MIGRATION = "0021_leadcall_applied.sql"
 SCHEMA = "leadcall_apply_test"
 NOW = datetime(2026, 12, 15, 9, 30, tzinfo=timezone.utc)
 LABEL = "Автообзвон — 1 — лиды"
+MSK = timezone(timedelta(hours=3))
+# Декабрьское предложение — кампания порции в большинстве тестов.
+BONUS = 1000
+EXPIRES_AT = datetime(2027, 1, 15, 23, 59, 59, tzinfo=MSK)
 
 
 @unittest.skipUnless(TEST_DB_DSN, "TEST_DB_DSN не задан — нужен настоящий Postgres")
@@ -80,11 +85,19 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
                     expires_at timestamptz,
                     meta jsonb NOT NULL DEFAULT '{}'
                 );
-                -- Те же колонки, что у adminbot.leadcall_days / leadcall_calls
-                -- (raketa-admin-bot/migrations/023_leadcall.sql), только нужные проходу.
+                -- Те же колонки, что у adminbot.leadcall_campaigns / leadcall_days /
+                -- leadcall_calls (raketa-admin-bot/migrations/023_leadcall.sql,
+                -- 024_leadcall_campaigns.sql), только нужные проходу.
+                CREATE TABLE leadcall_campaigns (
+                    id bigserial PRIMARY KEY,
+                    name text NOT NULL UNIQUE,
+                    bonus int NOT NULL,
+                    bonus_expires_at timestamptz NOT NULL
+                );
                 CREATE TABLE leadcall_days (
                     id bigserial PRIMARY KEY,
-                    label text NOT NULL
+                    label text NOT NULL DEFAULT '',
+                    campaign_id bigint NOT NULL REFERENCES leadcall_campaigns (id)
                 );
                 CREATE TABLE leadcall_calls (
                     id bigserial PRIMARY KEY,
@@ -99,13 +112,14 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
                 );
             """)
             await conn.execute((MIGRATIONS_DIR / MIGRATION).read_text(encoding="utf-8"))
-            self.day_id = await conn.fetchval(
-                "INSERT INTO leadcall_days (label) VALUES ($1) RETURNING id", LABEL)
+            # Метку у новых порций не пишут — название берётся из кампании.
+            self.day_id = await self._day(conn, LABEL, BONUS, EXPIRES_AT)
         self.patches = [
             mock.patch.object(bot, "pool", self.pool),
             mock.patch.object(bot, "LEADCALL_APPLY_ENABLED", True),
             mock.patch.object(bot, "LEADCALL_CALLS_SOURCE", f"{SCHEMA}.leadcall_calls"),
             mock.patch.object(bot, "LEADCALL_DAYS_SOURCE", f"{SCHEMA}.leadcall_days"),
+            mock.patch.object(bot, "LEADCALL_CAMPAIGNS_SOURCE", f"{SCHEMA}.leadcall_campaigns"),
         ]
         for patch in self.patches:
             patch.start()
@@ -118,8 +132,19 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
         await admin.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
         await admin.close()
 
+    async def _day(self, conn, name, bonus, expires_at) -> int:
+        """Кампания с предложением и порция в ней; возвращает порцию."""
+        campaign_id = await conn.fetchval(
+            """
+            INSERT INTO leadcall_campaigns (name, bonus, bonus_expires_at)
+            VALUES ($1, $2, $3) RETURNING id
+            """,
+            name, bonus, expires_at)
+        return await conn.fetchval(
+            "INSERT INTO leadcall_days (campaign_id) VALUES ($1) RETURNING id", campaign_id)
+
     async def _call(self, conn, phone10, outcome, *, source="leads", lead_id=None,
-                    client_id=None, lead_name=None) -> int:
+                    client_id=None, lead_name=None, day_id=None) -> int:
         return await conn.fetchval(
             """
             INSERT INTO leadcall_calls
@@ -127,7 +152,7 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id
             """,
-            self.day_id, phone10, source, lead_id, client_id, lead_name, outcome)
+            day_id or self.day_id, phone10, source, lead_id, client_id, lead_name, outcome)
 
     async def _card(self, conn, phone10):
         return await conn.fetchrow(
@@ -175,7 +200,7 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bonus), 1)
         self.assertEqual(bonus[0]["delta"], 1000)
         self.assertEqual(bonus[0]["happened_at"], NOW)
-        self.assertEqual(bonus[0]["expires_at"], LEADCALL_BONUS_EXPIRES_AT)
+        self.assertEqual(bonus[0]["expires_at"], EXPIRES_AT)
         self.assertEqual(
             json.loads(bonus[0]["meta"]),
             {"source": "leadcall", "call_id": call_id, "label": LABEL})
@@ -263,7 +288,7 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
             # Прямой повтор по тому же звонку — та же карточка, без второго бонуса.
             again = await apply_leadcall_bonus(
                 conn, call_id=first, phone10="9990000005", name="Дина", label=LABEL,
-                now=NOW + timedelta(minutes=2))
+                bonus=BONUS, expires_at=EXPIRES_AT, now=NOW + timedelta(minutes=2))
             applied = await self._applied(conn)
             first_card = await self._card(conn, "9990000005")
             second_card = await self._card(conn, "9990000006")
@@ -276,6 +301,40 @@ class LeadcallApplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(second_bonus), 1)
         self.assertEqual(first_card["bonus_balance"], 1000)
         self.assertEqual(second_card["bonus_balance"], 1000)
+
+    async def test_bonus_from_campaign(self):
+        january = datetime(2027, 2, 1, 23, 59, 59, tzinfo=MSK)
+        async with self.pool.acquire() as conn:
+            day_id = await self._day(conn, "Автообзвон — 3 — январь", 700, january)
+            call_id = await self._call(conn, "9990000009", "pressed_1", lead_name="Зоя",
+                                       day_id=day_id)
+            # Звонок декабрьской кампании в том же проходе — со своими бонусами.
+            await self._call(conn, "9990000010", "pressed_1", lead_name="Ира")
+
+        with self.assertLogs("bot", level="INFO") as logs:
+            await bot.run_leadcall_apply(now=NOW)
+
+        async with self.pool.acquire() as conn:
+            card = await self._card(conn, "9990000009")
+            bonus = await self._bonus_rows(conn, card["id"])
+            journal = await self._journal_sum(conn, card["id"])
+            december = await self._card(conn, "9990000010")
+            december_bonus = await self._bonus_rows(conn, december["id"])
+
+        self.assertEqual(len(bonus), 1)
+        self.assertEqual(bonus[0]["delta"], 700)
+        self.assertEqual(bonus[0]["expires_at"], january)
+        self.assertEqual(
+            json.loads(bonus[0]["meta"]),
+            {"source": "leadcall", "call_id": call_id, "label": "Автообзвон — 3 — январь"})
+        self.assertEqual(card["bonus_balance"], 700)
+        self.assertEqual(journal, 700)
+        self.assertEqual(december["bonus_balance"], 1000)
+        self.assertEqual(december_bonus[0]["expires_at"], EXPIRES_AT)
+        self.assertEqual(json.loads(december_bonus[0]["meta"])["label"], LABEL)
+        lines = [line for line in logs.output if f"звонок №{call_id} " in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("+700 бонусов", lines[0])
 
     async def test_pressed_2_sets_leads_promo_stop(self):
         async with self.pool.acquire() as conn:

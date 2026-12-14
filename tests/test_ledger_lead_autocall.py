@@ -1,27 +1,29 @@
 """Подарок автообзвона лидов в расчёте бонусов по журналу, без базы.
 
-Нажавшему «1» рабочий бот пишет строку `lead_autocall` на 1000 со сроком до конца
-дня 15.01.2027 МСК (ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`, задача 4;
-Р-14 (17), Р-20 (1)). Для расчёта это обычная пачка: до срока живёт, в срок сгорает.
+Нажавшему «1» рабочий бот пишет строку `lead_autocall` с бонусами и сроком кампании;
+здесь — декабрьская: 1000 до конца дня 15.01.2027 МСК (ТЗ `docs/plans/2026-12-12-автообзвон-лидов.md`,
+задача 4; `docs/plans/2026-12-14-таблица-обзвона.md`, задача 6; Р-14 (17), Р-20 (1)).
+Для расчёта это обычная пачка: до срока живёт, в срок сгорает.
 """
 import unittest
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from loyalty.leadcall import LEADCALL_BONUS, LEADCALL_BONUS_EXPIRES_AT
 from loyalty.ledger import LedgerRow, compute_state, next_burn
 
 MSK = ZoneInfo("Europe/Moscow")
 GIVEN_AT = datetime(2026, 12, 15, 11, 30, tzinfo=MSK)
+BONUS = 1000
+EXPIRES_AT = datetime(2027, 1, 15, 23, 59, 59, tzinfo=MSK)
 
 
 def gift_row() -> LedgerRow:
     return LedgerRow(
         id=1,
-        delta=LEADCALL_BONUS,
+        delta=BONUS,
         reason="lead_autocall",
         happened_at=GIVEN_AT,
-        expires_at=LEADCALL_BONUS_EXPIRES_AT,
+        expires_at=EXPIRES_AT,
         order_id=None,
         meta={"source": "leadcall", "call_id": 7, "label": "Автообзвон — 1 — лиды"},
     )

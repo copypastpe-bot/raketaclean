@@ -1,11 +1,12 @@
-"""Итоги автообзвона лидов в базе рабочего бота: карточка, 1000 бонусов, «стоп» лида.
+"""Итоги автообзвона лидов в базе рабочего бота: карточка, бонусы кампании, «стоп» лида.
 
 Админ-бот звонит и пишет итог звонка в `adminbot.leadcall_calls`; в схему `public`
 ему писать нельзя. Рабочий бот делает остальное (ТЗ
 `docs/plans/2026-12-12-автообзвон-лидов.md`, задача 4; Р-20 (1), (4)):
 
 - нажал «1» — карточка клиента по телефону (нет — новая со статусом `lead`)
-  и 1000 бонусов вида `lead_autocall` до конца дня 15.01.2027 МСК;
+  и бонусы вида `lead_autocall`: число и срок — из кампании звонка
+  (ТЗ `docs/plans/2026-12-14-таблица-обзвона.md`, задача 6);
 - нажал «2» — `promo_stop` лиду из таблицы `leads`; карточку клиента не метим.
 
 Каждый звонок — одна транзакция вместе со строкой `leadcall_applied`: строку
@@ -16,12 +17,8 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from loyalty.ledger import MOSCOW_TZ
 from loyalty.store import settle_client
 
-LEADCALL_BONUS = 1000
-# Срок 15 января (Р-14 (17)) — конец этого дня по Москве.
-LEADCALL_BONUS_EXPIRES_AT = datetime(2027, 1, 15, 23, 59, 59, tzinfo=MOSCOW_TZ)
 LEADCALL_SKIP_NOTE = "стоп — в списке обзвона"
 # У части лидов в поле имени записан телефон: такое имя в карточку не несём.
 _NAME_MAX_DIGITS = 6
@@ -65,13 +62,16 @@ async def apply_leadcall_bonus(
     phone10: str,
     name: str | None,
     label: str,
+    bonus: int,
+    expires_at: datetime,
     now: datetime,
 ) -> int:
-    """Нажал «1»: карточка по телефону и 1000 бонусов. Возвращает `client_id`.
+    """Нажал «1»: карточка по телефону и `bonus` бонусов до `expires_at`. Возвращает `client_id`.
 
+    `label`, `bonus`, `expires_at` — название кампании звонка, её бонусы и срок.
     Карточки нет — новая со статусом `lead`; статус и имя существующей не трогаем.
     Бонус — в порядке `apply_manual_bonus`: дожечь истёкшее, взять карточку под
-    блокировку, строка журнала, карточка + 1000. Звонок уже обработан — ничего
+    блокировку, строка журнала, карточка + `bonus`. Звонок уже обработан — ничего
     не пишем, возвращаем карточку из прежней отметки.
     """
     async with conn.transaction():
@@ -105,14 +105,14 @@ async def apply_leadcall_bonus(
             VALUES ($1, $2, 'lead_autocall', $3, $3, $4, $5::jsonb)
             """,
             client_id,
-            LEADCALL_BONUS,
+            bonus,
             now,
-            LEADCALL_BONUS_EXPIRES_AT,
+            expires_at,
             json.dumps({"source": "leadcall", "call_id": call_id, "label": label}),
         )
         await conn.execute(
             "UPDATE clients SET bonus_balance = $1, last_updated = NOW() WHERE id = $2",
-            int(card) + LEADCALL_BONUS,
+            int(card) + bonus,
             client_id,
         )
         await conn.execute(

@@ -7729,18 +7729,20 @@ async def run_address_backfill() -> None:
 
 # --- Автообзвон лидов: итоги звонков админ-бота (ТЗ docs/plans/2026-12-12-автообзвон-лидов.md, задача 4) ---
 
-# Откуда брать итоги звонков и метку дня. Константы, а не имена прямо в запросе:
+# Откуда брать итоги звонков, порцию и её кампанию (название, бонусы, срок;
+# ТЗ docs/plans/2026-12-14-таблица-обзвона.md, задача 6). Константы, а не имена прямо в запросе:
 # тесты подменяют их таблицами с теми же колонками в своей схеме.
 LEADCALL_CALLS_SOURCE = "adminbot.leadcall_calls"
 LEADCALL_DAYS_SOURCE = "adminbot.leadcall_days"
+LEADCALL_CAMPAIGNS_SOURCE = "adminbot.leadcall_campaigns"
 
 
 async def run_leadcall_apply(now: datetime | None = None) -> None:
     """Один проход по итогам автообзвона (фоновая задача, раз в минуту).
 
     Только при `LEADCALL_APPLY_ENABLED`. Берёт звонки с итогом `pressed_1`/`pressed_2`,
-    которых ещё нет в `leadcall_applied`: «1» — карточка и 1000 бонусов
-    (`apply_leadcall_bonus`), «2» — «стоп» лиду (`apply_leadcall_stop`). Каждый звонок —
+    которых ещё нет в `leadcall_applied`: «1» — карточка, бонусы и срок из кампании
+    порции (`apply_leadcall_bonus`), «2» — «стоп» лиду (`apply_leadcall_stop`). Каждый звонок —
     своя транзакция вместе с отметкой; сбой одного — в журнал, остальные идут дальше.
     """
     if pool is None or not LEADCALL_APPLY_ENABLED:
@@ -7749,9 +7751,11 @@ async def run_leadcall_apply(now: datetime | None = None) -> None:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
-            SELECT c.id, c.phone10, c.lead_id, c.lead_name, c.outcome, d.label
+            SELECT c.id, c.phone10, c.lead_id, c.lead_name, c.outcome,
+                   k.name, k.bonus, k.bonus_expires_at
             FROM {LEADCALL_CALLS_SOURCE} c
             JOIN {LEADCALL_DAYS_SOURCE} d ON d.id = c.day_id
+            JOIN {LEADCALL_CAMPAIGNS_SOURCE} k ON k.id = d.campaign_id
             WHERE c.outcome IN ('pressed_1', 'pressed_2')
               AND NOT EXISTS (SELECT 1 FROM leadcall_applied a WHERE a.call_id = c.id)
             ORDER BY c.id
@@ -7766,12 +7770,14 @@ async def run_leadcall_apply(now: datetime | None = None) -> None:
                         call_id=row["id"],
                         phone10=row["phone10"],
                         name=row["lead_name"],
-                        label=row["label"],
+                        label=row["name"],
+                        bonus=row["bonus"],
+                        expires_at=row["bonus_expires_at"],
                         now=moment,
                     )
                     logger.info(
-                        "Автообзвон: звонок №%s на %s — нажал «1», карточка %s, +1000 бонусов",
-                        row["id"], phone, client_id,
+                        "Автообзвон: звонок №%s на %s — нажал «1», карточка %s, +%s бонусов",
+                        row["id"], phone, client_id, row["bonus"],
                     )
                 else:
                     action = await apply_leadcall_stop(conn, call_id=row["id"], lead_id=row["lead_id"])
