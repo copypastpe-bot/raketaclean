@@ -829,6 +829,25 @@ async def test_next_planned_only_active_campaigns(pool):
     assert (await store.next_planned()).id == second
 
 
+async def test_start_dialing_only_active_campaign(pool):
+    """Кампанию сняли между выбором строки и стартом звонка (запрос шлюза) — звонка нет."""
+    store = PgLeadcallStore(pool)
+    stopped_id = await _campaign(pool, "Снята")
+    stopped = await _insert_call(pool, await _day(pool, "phones", 1, campaign_id=stopped_id),
+                                 "9990000001")
+    live = await _insert_call(pool, await _day(pool, "phones", 1), "9990000002")
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                           "stopped_at = now() WHERE id = $1", stopped_id)
+    at = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+
+    assert await store.start_dialing(stopped, at) is False
+    assert await store.start_dialing(live, at) is True
+    assert await store.start_dialing(live, at) is False                 # уже взята
+    assert [(c["phone10"], c["status"]) for c in await _calls(pool)] == [
+        ("9990000001", "planned"), ("9990000002", "dialing")]
+
+
 async def test_skip_days(pool):
     store = PgLeadcallStore(pool)
     assert await store.is_skip_day(date(2026, 12, 31)) is True      # засев миграции 024

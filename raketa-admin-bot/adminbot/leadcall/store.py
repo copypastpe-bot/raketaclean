@@ -345,13 +345,20 @@ class PgLeadcallStore:
                 "SELECT EXISTS (SELECT 1 FROM adminbot.autocall_leads WHERE status = 'calling')")
 
     async def start_dialing(self, call_id: int, started_at: datetime) -> bool:
-        """Намерение позвонить — до команды АТС. False — строку уже кто-то взял."""
+        """Намерение позвонить — до команды АТС.
+
+        False — строку уже кто-то взял или её кампанию сняли: между выбором строки
+        и стартом идёт запрос шлюза АТС, кампания за это время могла стать не `active`.
+        """
         async with self.pool.acquire() as conn:
             done = await conn.execute(
                 """
-                UPDATE adminbot.leadcall_calls
+                UPDATE adminbot.leadcall_calls c
                 SET status = 'dialing', started_at = $2, updated_at = now()
-                WHERE id = $1 AND status = 'planned'
+                FROM adminbot.leadcall_days d
+                JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id
+                WHERE c.id = $1 AND c.status = 'planned'
+                  AND d.id = c.day_id AND k.status = 'active'
                 """, call_id, started_at)
         return done.endswith(" 1")
 

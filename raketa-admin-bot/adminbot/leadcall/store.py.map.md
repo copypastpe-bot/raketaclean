@@ -32,23 +32,23 @@
 | 325 | `PgLeadcallStore.next_planned` | Следующая строка очереди кампаний `active`: пробные первыми, затем старшая порция и порядок строк |
 | 337 | `PgLeadcallStore.last_started_at` | Момент последнего начатого звонка — для паузы между звонками |
 | 341 | `PgLeadcallStore.autocall_busy` | Автозвонок сейчас кому-то звонит |
-| 347 | `PgLeadcallStore.start_dialing` | Намерение позвонить — до команды АТС |
-| 358 | `PgLeadcallStore.set_informer` | id автоинформатора в строку звонка |
-| 364 | `PgLeadcallStore.wait_history` | Линия ответила — ждём историю АТС |
-| 375 | `PgLeadcallStore.finish_call` | Итог звонка; нажавшему «1» — сделка в очередь |
-| 391 | `PgLeadcallStore.fail_call` | Звонок не создан: `failed` и ошибка |
-| 401 | `PgLeadcallStore.failed_in_a_row` | Последние N начатых звонков всех кампаний после снятия паузы — все `failed` |
-| 414 | `PgLeadcallStore.unknown_in_a_row` | Последние N завершённых звонков после снятия паузы — все `unknown` |
-| 431 | `PgLeadcallStore.skip_call` | Проверка не пустила: `planned` → `skipped` с причиной |
-| 438 | `PgLeadcallStore.expire_campaigns` | «Звоним до» прошла: `planned` действующих кампаний → `expired` |
-| 455 | `PgLeadcallStore.remove_stopped` | Кампания снята: её `planned` → `removed` |
-| 468 | `PgLeadcallStore.is_skip_day` | Дата в списке «не звоним» |
-| 474 | `PgLeadcallStore.active_pause` | Момент паузы робота, которую ещё не сняли; None — паузы нет |
-| 480 | `PgLeadcallStore.pause` | Поставить паузу робота; False — пауза уже стоит |
-| 488 | `PgLeadcallStore.waiting_count` | Сколько номеров ждёт: `planned` не снятых кампаний |
-| 501 | `PgLeadcallStore.deals_without_note` | Сделка заведена, примечания ещё нет |
-| 509 | `PgLeadcallStore.next_queued_deal` | Старшая строка очереди сделок без сделки |
-| 517 | `PgLeadcallStore.last_deal_created_at` | Момент последней заведённой сделки |
-| 522 | `PgLeadcallStore.save_deal` | Номер сделки сразу после создания |
-| 529 | `PgLeadcallStore.pending_metka` | Линия ответила без «1», метки ещё нет |
-| 538 | `PgLeadcallStore.set_crm_status` | Отметка сделки или метки и последняя ошибка |
+| 347 | `PgLeadcallStore.start_dialing` | Намерение позвонить — до команды АТС; только строке `planned` кампании `active` |
+| 365 | `PgLeadcallStore.set_informer` | id автоинформатора в строку звонка |
+| 371 | `PgLeadcallStore.wait_history` | Линия ответила — ждём историю АТС |
+| 382 | `PgLeadcallStore.finish_call` | Итог звонка; нажавшему «1» — сделка в очередь |
+| 398 | `PgLeadcallStore.fail_call` | Звонок не создан: `failed` и ошибка |
+| 408 | `PgLeadcallStore.failed_in_a_row` | Последние N начатых звонков всех кампаний после снятия паузы — все `failed` |
+| 421 | `PgLeadcallStore.unknown_in_a_row` | Последние N завершённых звонков после снятия паузы — все `unknown` |
+| 438 | `PgLeadcallStore.skip_call` | Проверка не пустила: `planned` → `skipped` с причиной |
+| 445 | `PgLeadcallStore.expire_campaigns` | «Звоним до» прошла: `planned` действующих кампаний → `expired` |
+| 462 | `PgLeadcallStore.remove_stopped` | Кампания снята: её `planned` → `removed` |
+| 475 | `PgLeadcallStore.is_skip_day` | Дата в списке «не звоним» |
+| 481 | `PgLeadcallStore.active_pause` | Момент паузы робота, которую ещё не сняли; None — паузы нет |
+| 487 | `PgLeadcallStore.pause` | Поставить паузу робота; False — пауза уже стоит |
+| 495 | `PgLeadcallStore.waiting_count` | Сколько номеров ждёт: `planned` не снятых кампаний |
+| 508 | `PgLeadcallStore.deals_without_note` | Сделка заведена, примечания ещё нет |
+| 516 | `PgLeadcallStore.next_queued_deal` | Старшая строка очереди сделок без сделки |
+| 524 | `PgLeadcallStore.last_deal_created_at` | Момент последней заведённой сделки |
+| 529 | `PgLeadcallStore.save_deal` | Номер сделки сразу после создания |
+| 536 | `PgLeadcallStore.pending_metka` | Линия ответила без «1», метки ещё нет |
+| 545 | `PgLeadcallStore.set_crm_status` | Отметка сделки или метки и последняя ошибка |
