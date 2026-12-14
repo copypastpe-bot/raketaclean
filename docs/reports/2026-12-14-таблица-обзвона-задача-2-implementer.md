@@ -146,3 +146,41 @@ test_leadcall_store.py + test_leadcall_engine.py (после) → 1 failed, 60 p
   записей. Кампании вводит агент, но задача 4 будет звонить с этим путём.
 - `LEADCALL_PROBE_PHONE` и `LEADCALL_AUDIO_DIR` не описаны ни в `raketa-admin-bot/docs/deploy.md`
   (там есть только `LEADCALL_AUDIO_PATH`, стр. ~638), ни в `raketa-admin-bot/.env.example`.
+
+## Круг правок 1
+
+Старт с `b10996b` (ревью `docs/reports/2026-12-14-таблица-обзвона-задача-2-review.md`, решения
+координатора). Коммит `2e4d258`.
+
+- `rehearsal_text` (`days.py`): вместо `day.label` — `day.campaign.name`. Тест
+  `test_phones_rehearsal_counts_fresh_and_old`: порция с пустой меткой в кампании
+  «Автообзвон — 3 — клиенты», ожидается это название в тексте.
+- `validate_campaign`: запись принимается, только если имя простое (`_plain_file_name`: не пустое,
+  без `/` и `\`, не начинается с точки, значит, не `..` и не скрытое, `Path(name).name == name`).
+  Иначе причина та же: `нет файла записи {файл}`. Новый тест
+  `test_validate_rejects_audio_outside_folder`: файл `x.wav` лежит рядом с папкой записей; `../x.wav`
+  и `/etc/passwd` (файл существует) дают эту причину.
+- `test_probe_ignores_ban_batch`: убрана строка `assert await store.called_phones() == {OWNER}`.
+  Номер в множестве держит обычная `done`, поэтому строка ничего не проверяла. «Пробная строка номер
+  не держит» по-прежнему проверяет `test_called_phones_excludes_skipped`.
+- `now=` в движке не трогал (задача 3).
+
+Проверка (из `raketa-admin-bot/`):
+
+```
+TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' \
+  /Users/evgenijpastusenko/Projects/raketaclean/raketa-admin-bot/.venv/bin/python -m pytest tests/test_leadcall_store.py -q
+
+до кода (RED):
+- 🧪 Репетиция автообзвона «Автообзвон — 3 — клиенты»: в списке 3 номеров ...
++ 🧪 Репетиция автообзвона «»: в списке 3 номеров ...
+FAILED tests/test_leadcall_store.py::test_validate_rejects_audio_outside_folder
+FAILED tests/test_leadcall_store.py::test_phones_rehearsal_counts_fresh_and_old
+2 failed, 31 passed in 2.66s
+
+после кода (GREEN):
+33 passed in 2.26s
+```
+
+Дополнительно `tests/test_leadcall_engine.py`: `29 passed in 3.20s`. Полный прогон в этом круге
+не запускал.
