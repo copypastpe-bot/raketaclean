@@ -2,15 +2,15 @@
 
 Кандидаты (`public.leads`, `public.clients`, `public.orders`, `public.staff`) —
 только чтение, как всё в схеме `public` (хард-правило проекта), через `bot_pool`.
-Своё состояние — `adminbot.leadcall_days` и `adminbot.leadcall_calls`
-(миграция 023), через `own_pool`. SQL живёт здесь, а не в `db.py`, — тем же
-приёмом, что `promo_callback/store.py`.
+Своё состояние — `adminbot.leadcall_campaigns`, `adminbot.leadcall_days` и
+`adminbot.leadcall_calls` (миграции 023, 024), через `own_pool`. SQL живёт здесь,
+а не в `db.py`, — тем же приёмом, что `promo_callback/store.py`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional, Sequence
 
 import asyncpg
@@ -90,16 +90,31 @@ async def load_candidates(bot_pool: asyncpg.Pool) -> list[Candidate]:
 
 
 @dataclass(frozen=True)
+class LeadcallCampaign:
+    """Кампания — строка `adminbot.leadcall_campaigns`: предложение, по которому звоним."""
+
+    id: int
+    name: str                         # название сделки в amoCRM
+    audio: str                        # имя файла в папке записей
+    bonus: int
+    bonus_expires_at: datetime
+    call_until: date                  # «звоним до», включительно, по МСК
+    probe: bool                       # пробная: только номер владельца, вне запрета
+    status: str                       # active | stopped
+
+
+@dataclass(frozen=True)
 class LeadcallDay:
-    """Заказ дня — строка `adminbot.leadcall_days`."""
+    """Порция номеров (бывший заказ дня) — строка `adminbot.leadcall_days`."""
 
     id: int
     created_at: datetime
     kind: str
     count: int
-    label: str
+    label: str                        # метка старых заказов; у новых порций пустая
     phones: Optional[tuple[str, ...]]
     status: str
+    campaign: LeadcallCampaign
 
 
 @dataclass(frozen=True)
@@ -113,6 +128,9 @@ class LeadcallCall:
     informer_id: Optional[str]
     started_at: Optional[datetime]
     finished_at: Optional[datetime]
+    campaign_id: int
+    probe: bool
+    queued_at: datetime               # когда номер поставлен в очередь (`created_at` порции)
 
 
 @dataclass(frozen=True)
@@ -121,23 +139,43 @@ class LeadcallCrmCall:
 
     id: int
     phone10: str
-    label: str                        # метка дня — название сделки
+    label: str                        # название кампании — название сделки
     outcome: Optional[str]
     deal_id: Optional[int]
     started_at: Optional[datetime]
     finished_at: Optional[datetime]
+    bonus: int
+    bonus_expires_at: datetime
 
 
-_CALL_COLUMNS = "c.id, c.day_id, c.phone10, c.status, c.informer_id, c.started_at, c.finished_at"
-_CRM_SELECT = ("SELECT c.id, c.phone10, d.label, c.outcome, c.deal_id, c.started_at, "
-               "c.finished_at FROM adminbot.leadcall_calls c "
-               "JOIN adminbot.leadcall_days d ON d.id = c.day_id ")
+# «Звонили» (Р-29): обычные строки в этих статусах — их номер второй раз не звоним.
+# То же условие держит уникальный индекс `uq_leadcall_calls_phone_called` (миграция 024).
+CALLED_STATUSES = ("planned", "dialing", "waiting_history", "done", "failed")
+
+_CAMPAIGN_COLUMNS = ("k.id, k.name, k.audio, k.bonus, k.bonus_expires_at, k.call_until, "
+                     "k.probe, k.status")
+_CALL_FROM = ("SELECT c.id, c.day_id, c.phone10, c.status, c.informer_id, c.started_at, "
+              "c.finished_at, d.campaign_id, c.probe, d.created_at AS queued_at "
+              "FROM adminbot.leadcall_calls c "
+              "JOIN adminbot.leadcall_days d ON d.id = c.day_id ")
+_CRM_SELECT = ("SELECT c.id, c.phone10, k.name AS label, c.outcome, c.deal_id, c.started_at, "
+               "c.finished_at, k.bonus, k.bonus_expires_at FROM adminbot.leadcall_calls c "
+               "JOIN adminbot.leadcall_days d ON d.id = c.day_id "
+               "JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id ")
+
+
+def _campaign(row: asyncpg.Record) -> LeadcallCampaign:
+    return LeadcallCampaign(id=row["id"], name=row["name"], audio=row["audio"],
+                            bonus=row["bonus"], bonus_expires_at=row["bonus_expires_at"],
+                            call_until=row["call_until"], probe=row["probe"],
+                            status=row["status"])
 
 
 def _crm_call(row: asyncpg.Record) -> LeadcallCrmCall:
     return LeadcallCrmCall(id=row["id"], phone10=row["phone10"], label=row["label"],
                            outcome=row["outcome"], deal_id=row["deal_id"],
-                           started_at=row["started_at"], finished_at=row["finished_at"])
+                           started_at=row["started_at"], finished_at=row["finished_at"],
+                           bonus=row["bonus"], bonus_expires_at=row["bonus_expires_at"])
 
 
 def _call(row: Optional[asyncpg.Record]) -> Optional[LeadcallCall]:
@@ -145,7 +183,9 @@ def _call(row: Optional[asyncpg.Record]) -> Optional[LeadcallCall]:
         return None
     return LeadcallCall(id=row["id"], day_id=row["day_id"], phone10=row["phone10"],
                         status=row["status"], informer_id=row["informer_id"],
-                        started_at=row["started_at"], finished_at=row["finished_at"])
+                        started_at=row["started_at"], finished_at=row["finished_at"],
+                        campaign_id=row["campaign_id"], probe=row["probe"],
+                        queued_at=row["queued_at"])
 
 
 class PgLeadcallStore:
@@ -157,19 +197,36 @@ class PgLeadcallStore:
     async def new_days(self) -> list[LeadcallDay]:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT id, created_at, kind, count, label, phones, status "
-                "FROM adminbot.leadcall_days WHERE status = 'new' ORDER BY id")
-        return [LeadcallDay(id=row["id"], created_at=row["created_at"], kind=row["kind"],
+                "SELECT d.id AS day_id, d.created_at, d.kind, d.count, d.label, d.phones, "
+                f"d.status AS day_status, {_CAMPAIGN_COLUMNS} "
+                "FROM adminbot.leadcall_days d "
+                "JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id "
+                "WHERE d.status = 'new' ORDER BY d.id")
+        return [LeadcallDay(id=row["day_id"], created_at=row["created_at"], kind=row["kind"],
                             count=row["count"], label=row["label"],
                             phones=None if row["phones"] is None else tuple(row["phones"]),
-                            status=row["status"])
+                            status=row["day_status"], campaign=_campaign(row))
                 for row in rows]
 
+    async def campaign(self, campaign_id: int) -> LeadcallCampaign:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT {_CAMPAIGN_COLUMNS} FROM adminbot.leadcall_campaigns k "
+                "WHERE k.id = $1", campaign_id)
+        if row is None:
+            raise LookupError(f"кампании №{campaign_id} нет")
+        return _campaign(row)
+
     async def called_phones(self) -> set[str]:
-        """Номера, которым уже звонили или позвонят: все, кроме `not_reached`."""
+        """Номера, которым уже звонили или позвонят: обычные строки `CALLED_STATUSES`.
+
+        Не держат номер: `not_reached` (старые), `skipped`, `removed`, `expired` и любые
+        строки пробных кампаний.
+        """
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT phone10 FROM adminbot.leadcall_calls WHERE status <> 'not_reached'")
+                "SELECT phone10 FROM adminbot.leadcall_calls "
+                "WHERE status = ANY($1::text[]) AND NOT probe", list(CALLED_STATUSES))
         return {row["phone10"] for row in rows}
 
     async def plan_day(self, day_id: int, calls: Sequence[Candidate]) -> None:
@@ -221,17 +278,16 @@ class PgLeadcallStore:
         """Звонок, который ещё идёт: набор или ожидание истории."""
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                f"SELECT {_CALL_COLUMNS} FROM adminbot.leadcall_calls c "
-                "WHERE c.status IN ('dialing', 'waiting_history') ORDER BY c.id LIMIT 1")
+                _CALL_FROM + "WHERE c.status IN ('dialing', 'waiting_history') "
+                "ORDER BY c.id LIMIT 1")
         return _call(row)
 
     async def next_planned(self) -> Optional[LeadcallCall]:
         """Следующий номер: старший заказ дня, затем порядок строк."""
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                f"SELECT {_CALL_COLUMNS} FROM adminbot.leadcall_calls c "
-                "JOIN adminbot.leadcall_days d ON d.id = c.day_id "
-                "WHERE c.status = 'planned' ORDER BY d.created_at, c.day_id, c.id LIMIT 1")
+                _CALL_FROM + "WHERE c.status = 'planned' "
+                "ORDER BY d.created_at, c.day_id, c.id LIMIT 1")
         return _call(row)
 
     async def last_started_at(self) -> Optional[datetime]:

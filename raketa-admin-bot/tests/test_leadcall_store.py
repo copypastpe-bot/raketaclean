@@ -11,7 +11,7 @@
 import asyncio
 import os
 import random
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import asyncpg
@@ -29,6 +29,13 @@ pytestmark = pytest.mark.skipif(not TEST_DB_DSN, reason="TEST_DB_DSN не зад
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = sorted((ROOT / "migrations").glob("*.sql"))
+MIGRATION_024 = ROOT / "migrations" / "024_leadcall_campaigns.sql"
+
+# Декабрьское предложение (ТЗ 2026-12-14, «Глобальные ограничения»).
+DEC_AUDIO = "raketa-1000_v3.wav"
+DEC_BONUS = 1000
+DEC_EXPIRES = datetime(2027, 1, 15, 23, 59, 59, tzinfo=timezone(timedelta(hours=3)))
+DEC_CALL_UNTIL = date(2026, 12, 31)
 
 FRESH = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
 FRESHER = datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc)
@@ -99,11 +106,35 @@ async def _card(pool, client_id, phone, *, status="lead", opt_out=False, created
             "VALUES ($1, $2, $3, $4, $5)", client_id, phone, status, opt_out, created_at)
 
 
-async def _day(pool, kind, count, *, label="Автообзвон — 1 — лиды", phones=None):
+async def _campaign(pool, name, *, probe=False):
+    """Кампания с декабрьским предложением; та же по имени — её номер."""
     async with pool.acquire() as conn:
         return await conn.fetchval(
-            "INSERT INTO adminbot.leadcall_days (kind, count, label, phones) "
-            "VALUES ($1, $2, $3, $4) RETURNING id", kind, count, label, phones)
+            "INSERT INTO adminbot.leadcall_campaigns "
+            "(name, audio, bonus, bonus_expires_at, call_until, probe) "
+            "VALUES ($1, $2, $3, $4, $5, $6) "
+            "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
+            name, DEC_AUDIO, DEC_BONUS, DEC_EXPIRES, DEC_CALL_UNTIL, probe)
+
+
+async def _day(pool, kind, count, *, label="Автообзвон — 1 — лиды", phones=None,
+               campaign_id=None):
+    if campaign_id is None:
+        campaign_id = await _campaign(pool, label)
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "INSERT INTO adminbot.leadcall_days (campaign_id, kind, count, label, phones) "
+            "VALUES ($1, $2, $3, $4, $5) RETURNING id", campaign_id, kind, count, label, phones)
+
+
+async def _insert_call(pool, day_id, phone10, *, status="planned", probe=False, **fields):
+    names = ["day_id", "phone10", "status", "probe", *fields]
+    values = [day_id, phone10, status, probe, *fields.values()]
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            f"INSERT INTO adminbot.leadcall_calls ({', '.join(names)}) "
+            f"VALUES ({', '.join(f'${i}' for i in range(1, len(names) + 1))}) RETURNING id",
+            *values)
 
 
 async def _day_row(pool, day_id):
@@ -210,6 +241,133 @@ async def test_second_call_same_phone_rejected_by_index(pool):
     assert await store.called_phones() == set()
     await store.plan_day(second, [_manual("9990000001")])
     assert len(await _calls(pool, second)) == 1
+
+
+# --- кампании (ТЗ 2026-12-14, задача 1) ---
+
+async def test_migration_024_twice(pool):
+    """Обёртка обновления гоняет все миграции на каждом выкате: второй прогон — без
+    ошибок, без дублей дней «не звоним» и без потери строк с новыми статусами."""
+    day_id = await _day(pool, "phones", 1, phones=["9990000001"])
+    await _insert_call(pool, day_id, "9990000001", status="skipped", skip_reason="уже звонили")
+
+    async with pool.acquire() as conn:
+        for migration in MIGRATIONS:
+            await conn.execute(migration.read_text())
+        skip_days = [row["day"] for row in await conn.fetch(
+            "SELECT day FROM adminbot.leadcall_skip_days ORDER BY day")]
+        campaigns = await conn.fetchval("SELECT count(*) FROM adminbot.leadcall_campaigns")
+        calls = await conn.fetch("SELECT status, skip_reason FROM adminbot.leadcall_calls")
+
+    assert skip_days == [date(2026, 12, 31) + timedelta(days=i) for i in range(9)]
+    assert skip_days[-1] == date(2027, 1, 8)
+    assert campaigns == 1
+    assert [(c["status"], c["skip_reason"]) for c in calls] == [("skipped", "уже звонили")]
+
+
+async def test_backfill_december(pool):
+    """Заказы как на сервере 14.12 → кампания на каждую метку и пробная для №2."""
+    l1, l2 = "Автообзвон — 1 — лиды", "Автообзвон — 2 — клиенты"
+    async with pool.acquire() as conn:
+        await conn.execute("DROP SCHEMA adminbot CASCADE")
+        for migration in MIGRATIONS:
+            if migration.name < "024":
+                await conn.execute(migration.read_text())
+        await conn.executemany(
+            "INSERT INTO adminbot.leadcall_days (id, kind, count, label, phones, status) "
+            "VALUES ($1, $2, $3, $4, $5, $6)",
+            [(1, "fresh", 100, l1, None, "rehearsed"),
+             (2, "phones", 1, l1, ["9990000001"], "planned"),           # проба владельца 13.12
+             (3, "fresh", 100, l1, None, "planned"),
+             (4, "phones", 93, l2, ["9990000004", "9990000005"], "planned")])
+        await conn.executemany(                                 # строк меньше, чем на сервере
+            "INSERT INTO adminbot.leadcall_calls (day_id, phone10, status) VALUES ($1, $2, $3)",
+            [(2, "9990000001", "done"), (3, "9990000002", "done"),
+             (3, "9990000003", "not_reached"), (4, "9990000004", "done"),
+             (4, "9990000005", "planned")])
+
+        for _ in range(2):
+            await conn.execute(MIGRATION_024.read_text())
+
+        campaigns = await conn.fetch(
+            "SELECT name, audio, bonus, bonus_expires_at, call_until, probe, status "
+            "FROM adminbot.leadcall_campaigns ORDER BY name")
+        days = {row["id"]: row["name"] for row in await conn.fetch(
+            "SELECT d.id, c.name FROM adminbot.leadcall_days d "
+            "JOIN adminbot.leadcall_campaigns c ON c.id = d.campaign_id")}
+        probe_calls = {row["day_id"]: row["probe"] for row in await conn.fetch(
+            "SELECT DISTINCT day_id, probe FROM adminbot.leadcall_calls")}
+        not_null = await conn.fetchval(
+            "SELECT attnotnull FROM pg_attribute "
+            "WHERE attrelid = 'adminbot.leadcall_days'::regclass AND attname = 'campaign_id'")
+
+    probe_name = "Проба владельца 13.12"
+    assert sorted(tuple(c) for c in campaigns) == sorted(
+        (name, DEC_AUDIO, DEC_BONUS, DEC_EXPIRES, DEC_CALL_UNTIL, probe, "active")
+        for name, probe in [(l1, False), (l2, False), (probe_name, True)])
+    assert days == {1: l1, 2: probe_name, 3: l1, 4: l2}
+    assert probe_calls == {2: True, 3: False, 4: False}
+    assert not_null is True
+
+
+async def test_probe_ignores_ban_index(pool):
+    """Часть 1 (база): пробная строка номер не держит; две обычные `planned` — нарушение."""
+    probe_day = await _day(pool, "phones", 1,
+                           campaign_id=await _campaign(pool, "Проба", probe=True))
+    day = await _day(pool, "phones", 1)
+    other = await _day(pool, "phones", 1)
+
+    await _insert_call(pool, probe_day, "9990000001", status="done", probe=True)
+    await _insert_call(pool, probe_day, "9990000001", status="planned", probe=True)
+    await _insert_call(pool, day, "9990000001")
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _insert_call(pool, other, "9990000001")
+
+
+async def test_called_phones_excludes_skipped(pool):
+    """«Звонили» — только обычные строки planned/dialing/waiting_history/done/failed."""
+    day = await _day(pool, "phones", 1)
+    probe_day = await _day(pool, "phones", 1,
+                           campaign_id=await _campaign(pool, "Проба", probe=True))
+    called = ["planned", "dialing", "waiting_history", "done", "failed"]
+    not_called = ["skipped", "removed", "expired", "not_reached"]
+    for n, status in enumerate(called + not_called, start=1):
+        await _insert_call(pool, day, f"99900000{n:02d}", status=status)
+    await _insert_call(pool, probe_day, "9990000099", status="done", probe=True)
+
+    assert await PgLeadcallStore(pool).called_phones() == {
+        f"99900000{n:02d}" for n in range(1, len(called) + 1)}
+
+
+async def test_store_reads_campaign(pool):
+    """Порция, звонок и строка для amoCRM несут кампанию и её предложение."""
+    store = PgLeadcallStore(pool)
+    campaign_id = await _campaign(pool, "Автообзвон — 3 — клиенты")
+    day_id = await _day(pool, "phones", 1, phones=["9990000001"], campaign_id=campaign_id)
+    async with pool.acquire() as conn:
+        queued_at = await conn.fetchval(
+            "SELECT created_at FROM adminbot.leadcall_days WHERE id = $1", day_id)
+
+    campaign = await store.campaign(campaign_id)
+    assert (campaign.id, campaign.name, campaign.audio, campaign.bonus,
+            campaign.bonus_expires_at, campaign.call_until, campaign.probe,
+            campaign.status) == (campaign_id, "Автообзвон — 3 — клиенты", DEC_AUDIO,
+                                 DEC_BONUS, DEC_EXPIRES, DEC_CALL_UNTIL, False, "active")
+    [day] = await store.new_days()
+    assert (day.id, day.campaign) == (day_id, campaign)
+
+    call_id = await _insert_call(pool, day_id, "9990000001")
+    call = await store.next_planned()
+    assert (call.id, call.campaign_id, call.probe, call.queued_at) == (
+        call_id, campaign_id, False, queued_at)
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE adminbot.leadcall_calls SET status = 'done', outcome = 'pressed_1', "
+            "deal_status = 'queued' WHERE id = $1", call_id)
+    crm = await store.next_queued_deal()
+    assert (crm.id, crm.label, crm.bonus, crm.bonus_expires_at) == (
+        call_id, "Автообзвон — 3 — клиенты", DEC_BONUS, DEC_EXPIRES)
 
 
 # --- заказ дня ---

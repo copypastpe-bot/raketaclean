@@ -51,11 +51,20 @@ async def pool():
         await pool.close()
 
 
+# Порция без кампании невозможна (миграция 024): кампания по метке, декабрьское предложение.
+_CAMPAIGN_SQL = (
+    "INSERT INTO adminbot.leadcall_campaigns (name, audio, bonus, bonus_expires_at, call_until) "
+    "VALUES ($1, 'raketa-1000_v3.wav', 1000, '2027-01-15 23:59:59+03', '2026-12-31') "
+    "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id")
+
+
 async def _day(pool):
     async with pool.acquire() as conn:
+        campaign_id = await conn.fetchval(_CAMPAIGN_SQL, LABEL)
         return await conn.fetchval(
-            "INSERT INTO adminbot.leadcall_days (created_at, kind, count, label, status) "
-            "VALUES ($1, 'phones', 0, $2, 'planned') RETURNING id", msk(8), LABEL)
+            "INSERT INTO adminbot.leadcall_days "
+            "(campaign_id, created_at, kind, count, label, status) "
+            "VALUES ($1, $2, 'phones', 0, $3, 'planned') RETURNING id", campaign_id, msk(8), LABEL)
 
 
 async def _call(pool, day_id, phone10, *, outcome, deal_status=None, finished_at=None):
