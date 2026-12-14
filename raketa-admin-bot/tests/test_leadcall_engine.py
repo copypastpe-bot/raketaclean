@@ -900,27 +900,38 @@ async def test_pause_counts_only_after_resume(pool):
     assert [c["phone11"] for c in fake.created] == ["7" + P5]
 
 
-async def test_pause_not_set_when_queue_count_fails(pool):
-    """Очередь не посчиталась — паузы нет (без письма не ставится); следующий раз — с письмом."""
+async def test_pause_set_when_queue_count_fails(pool, caplog):
+    """Очередь не посчиталась — пауза всё равно стоит, письмо уходит со словом «неизвестно».
+
+    Счётчики сбоев обнуляются при любом ответе `pause()`: и когда пауза поставлена,
+    и когда она уже стояла (тогда — молча, без второго письма и без подсчёта очереди).
+    """
     day = await _day(pool, created_at=msk(8))
     await _call(pool, day, P1)
     engine = _engine(pool, FakeInformer(), Clock(msk(11)))
-    real_count = engine.store.waiting_count
+    caplog.set_level(logging.INFO, logger="adminbot.leadcall")
+    counted = []
 
     async def broken():
-        raise ConnectionError("база недоступна")
+        counted.append(1)
+        raise ConnectionError("база недоступна, номер 79990000001")
 
     engine.store.waiting_count = broken
-    with pytest.raises(ConnectionError):
-        await engine._pause("АТС три звонка подряд не довела до итога", 7)
-    assert await engine.store.active_pause() is None and engine.mail.sent == []
-
-    engine.store.waiting_count = real_count
+    engine._gateway_failures = engine._precall_failures = 2
     await engine._pause("АТС три звонка подряд не довела до итога", 7)
+
     assert await engine.store.active_pause() is not None
+    assert (engine._gateway_failures, engine._precall_failures) == (0, 0)
     assert engine.mail.sent == [(
-        "⛔ Автообзвон на паузе: АТС три звонка подряд не довела до итога. В очереди ждут: 1. "
-        "Снять паузу — скажите агенту.", MAIL_LEADCALL_PAUSED, 7)]
+        "⛔ Автообзвон на паузе: АТС три звонка подряд не довела до итога. "
+        "В очереди ждут: неизвестно. Снять паузу — скажите агенту.", MAIL_LEADCALL_PAUSED, 7)]
+    assert "ConnectionError" in caplog.text and "…0001" in caplog.text
+    assert "9990000001" not in caplog.text
+
+    engine._gateway_failures = engine._precall_failures = 2
+    await engine._pause("АТС три звонка подряд не довела до итога", 8)   # пауза уже стоит
+    assert (engine._gateway_failures, engine._precall_failures) == (0, 0)
+    assert len(engine.mail.sent) == 1 and len(counted) == 1
 
 
 # --- очередь: не сгорает, «звоним до», снятие, дни «не звоним» (ТЗ 2026-12-14, задача 3) ---
