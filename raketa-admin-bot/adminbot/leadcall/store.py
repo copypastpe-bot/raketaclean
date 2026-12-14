@@ -323,10 +323,14 @@ class PgLeadcallStore:
         return _call(row)
 
     async def next_planned(self) -> Optional[LeadcallCall]:
-        """Следующий номер: пробные строки первыми, затем старшая порция и порядок строк."""
+        """Следующий номер: пробные строки первыми, затем старшая порция и порядок строк.
+
+        Только кампании `active`: снятая в секунду прохода уже не звонит.
+        """
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                _CALL_FROM + "WHERE c.status = 'planned' "
+                _CALL_FROM + "JOIN adminbot.leadcall_campaigns k ON k.id = d.campaign_id "
+                "WHERE c.status = 'planned' AND k.status = 'active' "
                 "ORDER BY c.probe DESC, d.created_at, c.day_id, c.id LIMIT 1")
         return _call(row)
 

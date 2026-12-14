@@ -799,6 +799,23 @@ async def test_expire_campaigns_and_remove_stopped(pool):
         ("9990000004", "removed"), ("9990000005", "dialing")]
 
 
+async def test_next_planned_only_active_campaigns(pool):
+    """Кампанию сняли в секунду прохода: её planned ещё не `removed`, но в очередь не идут."""
+    store = PgLeadcallStore(pool)
+    stopped_id = await _campaign(pool, "Снята")
+    stopped = await _day(pool, "phones", 1, campaign_id=stopped_id)        # старшая порция
+    live = await _day(pool, "phones", 1)
+    await _insert_call(pool, stopped, "9990000001")
+    second = await _insert_call(pool, live, "9990000002")
+    assert (await store.next_planned()).phone10 == "9990000001"
+
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE adminbot.leadcall_campaigns SET status = 'stopped', "
+                           "stopped_at = now() WHERE id = $1", stopped_id)
+
+    assert (await store.next_planned()).id == second
+
+
 async def test_skip_days(pool):
     store = PgLeadcallStore(pool)
     assert await store.is_skip_day(date(2026, 12, 31)) is True      # засев миграции 024
