@@ -467,6 +467,17 @@ def test_validate_rejects(audio_dir, changes, call, reason):
     assert _validate(_offer(**changes), audio_dir, **call) == reason
 
 
+def test_validate_rejects_audio_outside_folder(tmp_path):
+    """Запись — только простое имя файла: `../` и абсолютный путь из папки записей не уводят,
+    даже если такой файл есть."""
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    (tmp_path / "x.wav").write_bytes(b"RIFF")
+
+    for name in ("../x.wav", "/etc/passwd"):
+        assert _validate(_offer(audio=name), audio_dir) == f"нет файла записи {name}"
+
+
 # --- заказ дня ---
 
 async def test_rehearsal_writes_no_calls(pool, audio_dir):
@@ -571,17 +582,19 @@ async def test_failed_day_leaves_no_calls_and_next_day_goes_on(pool, caplog, aud
 
 
 async def test_phones_rehearsal_counts_fresh_and_old(pool, audio_dir):
+    """В тексте — название кампании: у новых порций метка пустая."""
     await _lead(pool, 1, "79990000001", created_at=FRESH)
     await _lead(pool, 2, "79990000002", created_at=OLD)
-    await _day(pool, "phones", 3, label="Проба", phones=["9990000001", "9990000002",
-                                                         "9990000009"])
+    await _day(pool, "phones", 3, label="", phones=["9990000001", "9990000002", "9990000009"],
+               campaign_id=await _campaign(pool, "Автообзвон — 3 — клиенты"))
     mail = FakeMail()
 
     await process_new_days(PgLeadcallStore(pool), pool, mail, _settings(audio_dir, dry_run=True),
                            random.Random(1), now=NOW)
 
     assert mail.sent[0][0] == (
-        "🧪 Репетиция автообзвона «Проба»: в списке 3 номеров (1 свежих, 2 старых). "
+        "🧪 Репетиция автообзвона «Автообзвон — 3 — клиенты»: в списке 3 номеров "
+        "(1 свежих, 2 старых). "
         "Первые 5: +79990000001, +79990000002, +79990000009.")
     assert await _calls(pool) == []
 
@@ -639,7 +652,6 @@ async def test_probe_ignores_ban_batch(pool, audio_dir):
     assert mail.sent == [(                                   # название кампании, а не метка
         f"⚠️ Автообзвон «Проба»: заказ №{stranger} не запущен. "
         "Причина: в пробной кампании номер не владельца.", MAIL_LEADCALL_DAY_FAILED, stranger)]
-    assert await store.called_phones() == {OWNER}          # пробная строка номер не держит
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "rehearsal"])

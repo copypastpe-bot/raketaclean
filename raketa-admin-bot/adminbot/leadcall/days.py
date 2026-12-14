@@ -53,6 +53,12 @@ def _ddmmyyyy(day: date) -> str:
     return day.strftime("%d.%m.%Y")
 
 
+def _plain_file_name(name: str) -> bool:
+    """Простое имя файла в папке записей: без каталогов, не `..`, не скрытое."""
+    return (bool(name) and "/" not in name and "\\" not in name
+            and not name.startswith(".") and Path(name).name == name)
+
+
 def validate_campaign(campaign: LeadcallCampaign, *, kind: str,
                       phones: Optional[Sequence[str]], now: datetime, audio_dir: Path,
                       probe_phone: str) -> Optional[str]:
@@ -78,7 +84,7 @@ def validate_campaign(campaign: LeadcallCampaign, *, kind: str,
     if campaign.call_until > expires:
         return (f"«звоним до» {_ddmmyyyy(campaign.call_until)} позже срока бонусов "
                 f"{_ddmmyyyy(expires)}")
-    if not (audio_dir / campaign.audio).is_file():
+    if not _plain_file_name(campaign.audio) or not (audio_dir / campaign.audio).is_file():
         return f"нет файла записи {campaign.audio}"
     if campaign.probe:
         if not probe_phone:
@@ -92,7 +98,7 @@ def rehearsal_text(day: LeadcallDay, plan: list[Candidate], fresh_phones: set[st
     """Что робот обзвонил бы по заказу. Телефоны — целиком: письмо только владельцу."""
     fresh = sum(1 for c in plan if c.phone10 in fresh_phones)
     first = ", ".join(for_owner(c.phone10) for c in plan[:_REHEARSAL_SHOWN])
-    return (f"🧪 Репетиция автообзвона «{day.label}»: в списке {len(plan)} номеров "
+    return (f"🧪 Репетиция автообзвона «{day.campaign.name}»: в списке {len(plan)} номеров "
             f"({fresh} свежих, {len(plan) - fresh} старых). Первые 5: {first}.")
 
 
