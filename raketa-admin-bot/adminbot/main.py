@@ -819,9 +819,9 @@ def _build_leadcall(settings: Settings, bot_pool: Any, own_pool: Any, mail: Owne
                       own_pool, mail, settings)
 
     ticks = [
-        engine.tick,           # порции в очередь, «звоним до» и снятие, затем звонок и итог
+        engine.tick,           # «звоним до» и снятие, порции в очередь, затем звонок и итог
         crm.tick,              # сделки нажавшим «1» и метка бонусов кампании в amoCRM (задача 3)
-        LeadcallReport(own_pool, bot_pool, mail).tick,   # итог дня в 20:05 МСК (задача 6)
+        LeadcallReport(own_pool, bot_pool, mail).tick,   # итог 20:05 (ТЗ 2026-12-14, задача 5)
     ]
     log.info("Автообзвон лидов: включён, режим %s",
              "репетиция" if settings.leadcall_dry_run else "БОЕВОЙ")

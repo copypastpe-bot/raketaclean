@@ -132,8 +132,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_leadcall_calls_phone_called
     ON adminbot.leadcall_calls (phone10)
     WHERE status IN ('planned', 'dialing', 'waiting_history', 'done', 'failed') AND NOT probe;
 
--- Перенос декабря: заказам без кампании. Предложение — декабрьское: запись
--- raketa-1000_v3.wav, 1000 бонусов до 15.01.2027 23:59 МСК (loyalty/leadcall.py),
+-- Перенос декабря: заказам без кампании. Предложение — значения декабрьской кампании:
+-- запись raketa-1000_v3.wav, 1000 бонусов до 15.01.2027 23:59 МСК,
 -- «звоним до» 31.12.2026 (в записи — «до конца декабря»).
 -- Проба владельца 13.12 (Р-27) — заказ №2 на один номер — в отдельную пробную кампанию.
 INSERT INTO adminbot.leadcall_campaigns
