@@ -23,7 +23,7 @@ import logging
 import random
 import re
 import traceback
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
@@ -47,6 +47,9 @@ _PHONE10 = re.compile(r"[0-9]{10}")
 # Предохранитель кампании (Р-29). Предел бонусов меняется только словом владельца.
 MAX_BONUS = 1000
 MAX_EXPIRY_DAYS = 92                  # «3 месяца» от сегодняшней даты МСК
+# Конец окна звонков (МСК) — `engine.CALL_LAST_START`: отсюда не импортируется, движок сам
+# импортирует этот модуль. Срок бонусов — позже этого часа в последний день «звоним до».
+CALL_WINDOW_END = time(17, 58)
 
 
 def _ddmmyyyy(day: date) -> str:
@@ -81,7 +84,8 @@ def validate_campaign(campaign: LeadcallCampaign, *, kind: str,
         return f"срок бонусов {_ddmmyyyy(expires)} дальше чем через 3 месяца"
     if campaign.call_until < today:
         return f"дата «звоним до» {_ddmmyyyy(campaign.call_until)} уже прошла"
-    if campaign.call_until > expires:
+    last_call = datetime.combine(campaign.call_until, CALL_WINDOW_END, tzinfo=MOSCOW_TZ)
+    if campaign.bonus_expires_at <= last_call:
         return (f"«звоним до» {_ddmmyyyy(campaign.call_until)} позже срока бонусов "
                 f"{_ddmmyyyy(expires)}")
     if not _plain_file_name(campaign.audio) or not (audio_dir / campaign.audio).is_file():
