@@ -900,6 +900,29 @@ async def test_pause_counts_only_after_resume(pool):
     assert [c["phone11"] for c in fake.created] == ["7" + P5]
 
 
+async def test_pause_not_set_when_queue_count_fails(pool):
+    """Очередь не посчиталась — паузы нет (не бывает паузы без письма); следующий раз — с письмом."""
+    day = await _day(pool, created_at=msk(8))
+    await _call(pool, day, P1)
+    engine = _engine(pool, FakeInformer(), Clock(msk(11)))
+    real_count = engine.store.waiting_count
+
+    async def broken():
+        raise ConnectionError("база недоступна")
+
+    engine.store.waiting_count = broken
+    with pytest.raises(ConnectionError):
+        await engine._pause("АТС три звонка подряд не довела до итога", 7)
+    assert await engine.store.active_pause() is None and engine.mail.sent == []
+
+    engine.store.waiting_count = real_count
+    await engine._pause("АТС три звонка подряд не довела до итога", 7)
+    assert await engine.store.active_pause() is not None
+    assert engine.mail.sent == [(
+        "⛔ Автообзвон на паузе: АТС три звонка подряд не довела до итога. В очереди ждут: 1. "
+        "Снять паузу — скажите агенту.", MAIL_LEADCALL_PAUSED, 7)]
+
+
 # --- очередь: не сгорает, «звоним до», снятие, дни «не звоним» (ТЗ 2026-12-14, задача 3) ---
 
 async def test_planned_survive_end_of_day(pool):

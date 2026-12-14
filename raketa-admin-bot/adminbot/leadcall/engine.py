@@ -161,12 +161,15 @@ class LeadcallEngine:
             log.info("Автообзвон: %s номеров снятых кампаний — removed", removed)
 
     async def _pause(self, reason: str, ref: int) -> None:
-        """Стоп-кран: пауза всего робота и одно сообщение владельцу; пауза уже есть — молча."""
+        """Стоп-кран: пауза всего робота и одно сообщение владельцу; пауза уже есть — молча.
+
+        Очередь считается до записи паузы: сбой подсчёта не оставляет паузу без письма.
+        """
         self._gateway_failures = 0
         self._precall_failures = 0
+        waiting = await self.store.waiting_count()
         if not await self.store.pause(reason):
             return
-        waiting = await self.store.waiting_count()
         log.error("Автообзвон на паузе: %s. В очереди ждут: %s", reason, waiting)
         await self.mail.send(paused_text(reason, waiting), kind=MAIL_LEADCALL_PAUSED, ref=ref)
 
