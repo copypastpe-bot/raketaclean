@@ -179,3 +179,55 @@ GREEN, движок и хранилище: `75 passed in 6.79s`. Все тест
   (544 строки).
 - Тестовые файлы `test_leadcall_engine.py` (1032) и `test_leadcall_store.py` (858) длиннее 500 строк без
   карт — как и до работы (тесты в проекте карт не имеют).
+
+## Круг правок 1
+
+По ревью `docs/reports/2026-12-14-таблица-обзвона-задача-3-review.md` и решениям координатора; старт
+с `374973c` (сверено `git rev-parse --short HEAD`).
+
+Что поменял:
+
+1. (Important 1) `engine.py`: константа `PRECALL_SKIPS_PER_TICK = 10`; `_next_to_call` после 10
+   пропусков за проход возвращает None — звонка в этом проходе нет, остальное проверит следующий
+   проход (у пропуска `started_at` пустой, промежуток между звонками не тратится). «В этом же проходе
+   берётся следующая строка» — теперь для первых 10 (решение координатора). Тест
+   `test_precall_skips_limited_per_tick`: 11 строк сотрудников и чистая строка — первый проход
+   пропускает 10 и не звонит (шлюз не спрашивается), второй пропускает 11-ю и звонит чистой.
+2. (Minor 2) Тест `test_pause_finishes_active_call_without_precall`: пауза уже стоит, идущий звонок
+   доводится до итога (`done`, `no_answer`), строка «на пропуск» остаётся `planned`, подменённая
+   `precall_reason` не вызвана, звонков и запросов шлюза нет. На коде до правки тест зелёный — это
+   страховка поведения, которое уже было верным.
+3. Устаревшие описания: комментарий у `engine.tick` в `adminbot/main.py:822` («порции в очередь,
+   «звоним до» и снятие, затем звонок и итог»); описание `PgLeadcallStore.next_planned` («старшая
+   порция (любой кампании), затем порядок строк»). Строки `store.py` не сдвинулись (544, `next_planned`
+   на 320) — карта `store.py.map.md` верна, не менял.
+
+Проверка (интерпретатор основной копии, из `.worktrees/leadcall-table/raketa-admin-bot`):
+
+RED — новые тесты при прежнем движке: сначала без константы
+
+```
+ERROR tests/test_leadcall_engine.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+```
+
+затем с одной константой, без предела в цикле:
+
+```
+FAILED tests/test_leadcall_engine.py::test_precall_skips_limited_per_tick - A...
+1 failed, 36 passed in 5.06s
+```
+
+GREEN:
+
+```
+TEST_DB_DSN=postgresql://postgres@127.0.0.1:5432/adminbot_test rtk proxy perl -e 'alarm 540; exec @ARGV' \
+  /Users/evgenijpastusenko/Projects/raketaclean/raketa-admin-bot/.venv/bin/python -m pytest \
+  tests/test_leadcall_engine.py tests/test_leadcall_store.py -q 2>&1 | tail -3
+77 passed in 7.12s
+```
+
+Полный прогон админ-бота в этом круге не запускал (координатор просил два файла); правка `main.py` —
+только комментарий.
+
+Не трогал: списки карт в `CLAUDE.md` (сделает координатор); вопросы 3 и 4 ревью — у владельца.
