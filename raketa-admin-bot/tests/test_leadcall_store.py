@@ -2,7 +2,7 @@
 
 ТЗ 2026-12-12, задача 1. Нужен Postgres: DSN в переменной TEST_DB_DSN. Без него
 тесты пропускаются (как в test_db_schema.py). `public.leads`, `public.clients`,
-`public.orders`, `public.staff` — свои урезанные наброски (только нужные
+`public.orders`, `public.staff`, `public.cleaning_orders` — свои урезанные наброски (только нужные
 колонки), как `test_feedback_store.py` заводит свою копию `public.orders`:
 общий `tests/fixtures/bot_schema_min.sql` не трогаем — им пользуются другие тесты.
 Телефоны выдуманные (`7999000000N`).
@@ -43,7 +43,7 @@ FRESH = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc)
 FRESHER = datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc)
 OLD = datetime(2025, 10, 10, 9, 0, tzinfo=timezone.utc)
 
-_BOT_TABLES = ("leads", "clients", "orders", "staff")
+_BOT_TABLES = ("cleaning_orders", "leads", "clients", "orders", "staff")
 
 
 @pytest.fixture
@@ -83,6 +83,12 @@ async def pool():
             CREATE TABLE public.staff (
                 id     bigint PRIMARY KEY,
                 phone  text
+            );
+            CREATE TABLE public.cleaning_orders (
+                id          bigint PRIMARY KEY,
+                client_id   bigint NOT NULL,
+                created_at  timestamptz NOT NULL DEFAULT now(),
+                deleted_at  timestamptz
             );
             """
         )
@@ -709,6 +715,30 @@ async def test_precall_reason_reads_bot_tables(pool):
 
     assert reasons == {1: "staff", 2: "opt_out", 3: None, 4: "stop", 5: "stop",
                        6: "ordered", 7: "ordered", 8: None, 9: None}
+
+
+async def _cleaning(pool, order_id, client_id, *, created_at, deleted_at=None):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO public.cleaning_orders (id, client_id, created_at, deleted_at) "
+            "VALUES ($1, $2, $3, $4)", order_id, client_id, created_at, deleted_at)
+
+
+async def test_precall_reason_cleaning_after_queue(pool):
+    """Проведённая уборка после постановки — `ordered`; уборка до постановки и удалённая — звоним.
+
+    Уборка пишется в `public.cleaning_orders`, телефон — карточки клиента (`client_id`).
+    """
+    for n in (1, 2, 3, 4):
+        await _card(pool, n, f"+7 999 000-00-0{n}", status="client")
+    await _cleaning(pool, 1, 1, created_at=QUEUED + timedelta(minutes=5))
+    await _cleaning(pool, 2, 2, created_at=QUEUED - timedelta(days=30))
+    await _cleaning(pool, 3, 3, created_at=QUEUED + timedelta(minutes=5),
+                    deleted_at=QUEUED + timedelta(minutes=10))
+    await _cleaning(pool, 4, 4, created_at=QUEUED)                    # не позже постановки
+
+    assert [await precall_reason(pool, f"999000000{n}", QUEUED) for n in (1, 2, 3, 4)] == [
+        "ordered", None, None, None]
 
 
 async def test_precall_reason_first_match(pool):

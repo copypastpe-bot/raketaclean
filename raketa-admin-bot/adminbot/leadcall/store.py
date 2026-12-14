@@ -1,7 +1,7 @@
 """Postgres автообзвона: кандидаты из базы рабочего бота и своё состояние.
 
-Кандидаты (`public.leads`, `public.clients`, `public.orders`, `public.staff`) —
-только чтение, как всё в схеме `public` (хард-правило проекта), через `bot_pool`.
+Кандидаты (`public.leads`, `public.clients`, `public.orders`, `public.staff`) и проверка
+перед звонком (ещё `public.cleaning_orders`) — только чтение, как всё в схеме `public` (хард-правило проекта), через `bot_pool`.
 Своё состояние — `adminbot.leadcall_campaigns`, `adminbot.leadcall_days`,
 `adminbot.leadcall_calls`, `adminbot.leadcall_skip_days` и `adminbot.leadcall_pauses`
 (миграции 023, 024), через `own_pool`. SQL живёт здесь,
@@ -69,7 +69,8 @@ WHERE r.phone10 IS NOT NULL
 # Проверка перед звонком (ТЗ 2026-12-14, задача 3): первая совпавшая причина не звонить.
 # Номер — те же 10 цифр, что у кандидатов; «стоп» лида — по телефону или «имени»,
 # как в `_CANDIDATES_SQL`. Заказ — только созданный после постановки номера в очередь:
-# старый заказ клиента звонку по кампании клиентов не мешает.
+# старый заказ клиента звонку по кампании клиентов не мешает. Заказ — строка `public.orders`
+# или проведённая уборка `public.cleaning_orders` (не удалённая; телефон — карточки клиента).
 _PRECALL_SQL = f"""
 SELECT CASE
     WHEN EXISTS (SELECT 1 FROM public.staff s WHERE {_phone10('s.phone')} = $1)
@@ -84,6 +85,10 @@ SELECT CASE
     WHEN EXISTS (SELECT 1 FROM public.orders o
                  WHERE o.created_at > $2
                    AND ({_phone10('o.phone')} = $1 OR {_phone10('o.phone_digits')} = $1))
+      OR EXISTS (SELECT 1 FROM public.cleaning_orders co
+                 JOIN public.clients c ON c.id = co.client_id
+                 WHERE co.deleted_at IS NULL AND co.created_at > $2
+                   AND {_phone10('c.phone')} = $1)
         THEN 'ordered'
 END
 """

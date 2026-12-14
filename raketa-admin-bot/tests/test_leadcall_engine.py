@@ -42,7 +42,7 @@ def msk(hour, minute=0, second=0, *, day=14):
     return datetime(2026, 12, day, hour, minute, second, tzinfo=MOSCOW_TZ)
 
 
-_BOT_TABLES = ("leads", "clients", "orders", "staff")
+_BOT_TABLES = ("cleaning_orders", "leads", "clients", "orders", "staff")
 _BOT_SCHEMA = """
 CREATE TABLE public.leads (
     id          bigint PRIMARY KEY,
@@ -70,6 +70,12 @@ CREATE TABLE public.orders (
 CREATE TABLE public.staff (
     id     bigint PRIMARY KEY,
     phone  text
+);
+CREATE TABLE public.cleaning_orders (
+    id          bigint PRIMARY KEY,
+    client_id   bigint NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    deleted_at  timestamptz
 );
 """
 
@@ -1005,6 +1011,27 @@ async def test_precall_old_order_does_not_block(pool):
     assert await _skip_reason(pool, ordered) == "ordered"
     assert [c["phone11"] for c in fake.created] == ["7" + P2]
     assert (await _row(pool, client))["status"] == "dialing"
+
+
+async def test_precall_cleaning_after_queue_skips(pool):
+    """Проведённая уборка после постановки — пропуск `ordered`; до постановки и удалённая — звоним."""
+    day = await _day(pool, created_at=msk(8))                 # номера встали в очередь в 8:00
+    ids = [await _call(pool, day, phone) for phone in (P1, P2)]
+    for n, phone in enumerate((P1, P2), start=1):
+        await _sql(pool, "INSERT INTO public.clients (id, phone, status) "
+                         "VALUES ($1, $2, 'client')", n, "+7" + phone)
+    # P1 — уборка, пока ждал; P2 — уборка до постановки и удалённая уборка после неё.
+    await _sql(pool, "INSERT INTO public.cleaning_orders (id, client_id, created_at, deleted_at) "
+                     "VALUES (1, 1, $1, NULL), (2, 2, $2, NULL), (3, 2, $1, $3)",
+               msk(9), msk(12, day=1), msk(9, 30))
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    assert [(await _row(pool, i))["status"] for i in ids] == ["skipped", "dialing"]
+    assert await _skip_reason(pool, ids[0]) == "ordered"
+    assert [c["phone11"] for c in fake.created] == ["7" + P2]
 
 
 async def test_precall_staff_optout_stop(pool):
