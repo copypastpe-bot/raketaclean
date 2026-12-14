@@ -37,10 +37,9 @@ DEFAULT_BACKLOG_FROM = date(2026, 8, 21)
 DEFAULT_CALENDAR_ID = "raketaclean52@gmail.com"
 DEFAULT_GCAL_KEY_FILE = "~/.gcal.json"
 
-# Автообзвон лидов (ТЗ 2026-12-12): запись владельца на сервере и номер, с
-# которого звонит робот, — …7523 «Сарафан» (Р-19).
-DEFAULT_LEADCALL_AUDIO_PATH = "/opt/raketa-admin-bot/audio/raketa-1000_v3.wav"
-# Папка записей кампаний (ТЗ 2026-12-14): в кампании — только имя файла.
+# Автообзвон лидов (ТЗ 2026-12-12): номер, с которого звонит робот, — …7523
+# «Сарафан» (Р-19). Папка записей кампаний (ТЗ 2026-12-14): в кампании — только
+# имя файла.
 DEFAULT_LEADCALL_AUDIO_DIR = "/opt/raketa-admin-bot/audio"
 DEFAULT_LEADCALL_TRUNK_NUMBER = "79040437523"
 
@@ -251,13 +250,12 @@ class Settings:
     feedback_tasks_enabled: bool = False
     feedback_tasks_dry_run: bool = True
 
-    # Автообзвон лидов с подарком 1000 бонусов (ТЗ 2026-12-12): свой
-    # выключатель и своя репетиция, по умолчанию выключен и в репетиции.
-    # Звонит автоинформатором АТС с номера …7523 «Сарафан» записью владельца,
+    # Автообзвон лидов (ТЗ 2026-12-12, 2026-12-14): свой выключатель и своя
+    # репетиция, по умолчанию выключен и в репетиции. Звонит автоинформатором
+    # АТС с номера …7523 «Сарафан» записью кампании (файл в `leadcall_audio_dir`),
     # не чаще одного звонка в `leadcall_gap_sec` секунд.
     leadcall_enabled: bool = False
     leadcall_dry_run: bool = True
-    leadcall_audio_path: str = DEFAULT_LEADCALL_AUDIO_PATH
     leadcall_trunk_number: str = DEFAULT_LEADCALL_TRUNK_NUMBER
     leadcall_gap_sec: int = 270
     # Номер владельца для пробных кампаний — 10 цифр; пусто — проба не запускается.
@@ -392,8 +390,6 @@ class Settings:
             feedback_tasks_dry_run=_flag("FEEDBACK_TASKS_DRY_RUN", True),
             leadcall_enabled=_flag("LEADCALL_ENABLED", False),
             leadcall_dry_run=_flag("LEADCALL_DRY_RUN", True),
-            leadcall_audio_path=(os.environ.get("LEADCALL_AUDIO_PATH", "").strip()
-                                 or DEFAULT_LEADCALL_AUDIO_PATH),
             leadcall_trunk_number=(os.environ.get("LEADCALL_TRUNK_NUMBER", "").strip()
                                    or DEFAULT_LEADCALL_TRUNK_NUMBER),
             leadcall_gap_sec=_int("LEADCALL_GAP_SEC", 270),

@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = sorted((ROOT / "migrations").glob("*.sql"))
 
 P1, P2 = "9990000001", "9990000002"
-AUDIO = "/opt/raketa-admin-bot/audio/test.wav"
+AUDIO_DIR = "/opt/raketa-admin-bot/audio-test"   # папка записей; подделка АТС файл не читает
 TRUNK = "79040437523"
 
 
@@ -97,14 +97,15 @@ LABEL = "Автообзвон — 1 — лиды"
 
 
 # Порция без кампании невозможна (миграция 024): кампания по имени, декабрьское предложение.
-async def _campaign(pool, name=LABEL, *, call_until=date(2026, 12, 31), probe=False):
+async def _campaign(pool, name=LABEL, *, call_until=date(2026, 12, 31), probe=False,
+                    audio="raketa-1000_v3.wav"):
     async with pool.acquire() as conn:
         return await conn.fetchval(
             "INSERT INTO adminbot.leadcall_campaigns "
             "(name, audio, bonus, bonus_expires_at, call_until, probe) "
-            "VALUES ($1, 'raketa-1000_v3.wav', 1000, '2027-01-15 23:59:59+03', $2, $3) "
+            "VALUES ($1, $4, 1000, '2027-01-15 23:59:59+03', $2, $3) "
             "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
-            name, call_until, probe)
+            name, call_until, probe, audio)
 
 
 async def _day(pool, *, created_at, status="planned", phones=None, campaign_id=None):
@@ -234,7 +235,7 @@ def _settings(*, dry_run=False):
     return Settings(tg_token="t", owner_tg_id=1, bot_db_dsn="x", own_db_dsn="x",
                     amo_base_url="https://amo.example", amo_token="t",
                     leadcall_enabled=True, leadcall_dry_run=dry_run,
-                    leadcall_audio_path=AUDIO)
+                    leadcall_audio_dir=AUDIO_DIR)
 
 
 def _engine(pool, informer, clock, *, dry_run=False):
@@ -341,6 +342,29 @@ async def test_gap_between_calls(pool):
     assert [c["phone11"] for c in fake.created] == ["7" + P1, "7" + P2]
 
 
+async def test_call_uses_campaign_audio(pool):
+    """Задача 4: запись звонка — файл кампании строки в папке записей."""
+    first = await _day(pool, created_at=msk(8),
+                       campaign_id=await _campaign(pool, "Тест — 7", audio="test-7.wav"))
+    second = await _day(pool, created_at=msk(8, 5),
+                        campaign_id=await _campaign(pool, "Тест — 8", audio="test-8.wav"))
+    await _call(pool, first, P1)
+    await _call(pool, second, P2)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+    fake.finish("inf-1", success=False)
+    clock.at = msk(11, 1)
+    await engine.tick()
+    clock.at = msk(11, 4, 30)
+    await engine.tick()
+
+    assert [(c["phone11"], c["audio_path"]) for c in fake.created] == [
+        ("7" + P1, str(Path(AUDIO_DIR) / "test-7.wav")),
+        ("7" + P2, str(Path(AUDIO_DIR) / "test-8.wav"))]
+
+
 # --- итог звонка ---
 
 async def test_unknown_after_10_minutes(pool):
@@ -411,7 +435,8 @@ async def test_pressed_1_queues_deal(pool, tmp_path):
     await engine.tick()
     [call_id] = await _call_ids(pool)
     assert fake.created == [{"name": f"Автообзвон {call_id}", "phone11": "7" + P1,
-                             "audio_path": AUDIO, "gateway": "gw-hash"}]
+                             "audio_path": str(tmp_path / "raketa-1000_v3.wav"),
+                             "gateway": "gw-hash"}]
     row = await _row(pool, call_id)
     assert (row["status"], row["informer_id"], row["started_at"]) == ("dialing", "inf-1", msk(11))
 

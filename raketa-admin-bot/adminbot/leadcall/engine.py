@@ -1,6 +1,6 @@
 """Звонок автоинформатором, итог звонка, очередь и пауза робота.
 
-ТЗ 2026-12-12, задача 2; ТЗ 2026-12-14 «таблица обзвона», задача 3.
+ТЗ 2026-12-12, задача 2; ТЗ 2026-12-14 «таблица обзвона», задачи 3–4.
 
 `LeadcallEngine.tick` — шаг цикла автообзвона (раз в 30 секунд, `days.LeadcallLoop`).
 За проход: разобрать новые порции, убрать из очереди строки кампаний, у которых прошла
@@ -23,6 +23,8 @@
 владельца 14.12): проверка перед звонком три прохода подряд не прочитала базу бота —
 номер остаётся `planned`. Идущий звонок доводится и на паузе.
 
+Запись звонка — файл кампании строки (`audio`) в папке записей `leadcall_audio_dir`.
+
 Намерение звонить пишется в базу до команды АТС, а id автоинформатора — сразу
 после: служба, упавшая посреди звонка, после перезапуска находит его по имени
 и второго звонка на тот же номер не создаёт.
@@ -35,6 +37,7 @@ import logging
 import random
 import traceback
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import aiohttp
@@ -309,6 +312,8 @@ class LeadcallEngine:
         call = await self._next_to_call()
         if call is None:
             return
+        campaign = await self.store.campaign(call.campaign_id)
+        audio_path = str(Path(settings.leadcall_audio_dir) / campaign.audio)
 
         # Шлюз — до намерения: его сбой не сжигает номер, попытка повторится через
         # паузу между звонками; третий сбой подряд — пауза робота (`_gateway_failed`).
@@ -325,7 +330,7 @@ class LeadcallEngine:
         try:
             informer_id = await self.informer.create(
                 name=informer_name(call.id), phone11="7" + call.phone10,
-                audio_path=settings.leadcall_audio_path, gateway=gateway)
+                audio_path=audio_path, gateway=gateway)
         except NO_ANSWER_ERRORS as exc:
             # Ответа АТС нет — звонок мог уйти. Строка остаётся `dialing` без id:
             # следующий проход ищет автоинформатор по имени (правило 3).
