@@ -1,6 +1,7 @@
-"""amoCRM автообзвона: очередь сделок для нажавших «1» и метка 1000 в поле контакта.
+"""amoCRM автообзвона: очередь сделок для нажавших «1» и метка в поле контакта.
 
-ТЗ 2026-12-12, задача 3. Нужен Postgres: DSN в переменной TEST_DB_DSN, без него
+ТЗ 2026-12-12, задача 3; ТЗ 2026-12-14 «таблица обзвона», задача 4: название сделки,
+примечание и число метки — из кампании. Нужен Postgres: DSN в переменной TEST_DB_DSN, без него
 тесты пропускаются (как test_leadcall_engine.py). amoCRM — подделка `FakeAmo`
 из tests/fakes.py (в сеть не ходит), часы управляемые: «сейчас» задаёт тест.
 Телефоны выдуманные (`7999000000N`).
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = sorted((ROOT / "migrations").glob("*.sql"))
 
 LABEL = "Автообзвон — 1 — лиды"
+DEC_EXPIRES = datetime(2027, 1, 15, 23, 59, 59, tzinfo=MOSCOW_TZ)   # декабрьское предложение
 P1, P2, P3 = "9990000001", "9990000002", "9990000003"
 
 
@@ -51,20 +53,25 @@ async def pool():
         await pool.close()
 
 
-# Порция без кампании невозможна (миграция 024): кампания по метке, декабрьское предложение.
+# Порция без кампании невозможна (миграция 024): по умолчанию — декабрьское предложение.
 _CAMPAIGN_SQL = (
     "INSERT INTO adminbot.leadcall_campaigns (name, audio, bonus, bonus_expires_at, call_until) "
-    "VALUES ($1, 'raketa-1000_v3.wav', 1000, '2027-01-15 23:59:59+03', '2026-12-31') "
+    "VALUES ($1, 'raketa-1000_v3.wav', $2, $3, '2026-12-31') "
     "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id")
 
 
-async def _day(pool):
+async def _day(pool, campaign=LABEL, *, bonus=1000, bonus_expires_at=DEC_EXPIRES):
     async with pool.acquire() as conn:
-        campaign_id = await conn.fetchval(_CAMPAIGN_SQL, LABEL)
+        campaign_id = await conn.fetchval(_CAMPAIGN_SQL, campaign, bonus, bonus_expires_at)
         return await conn.fetchval(
             "INSERT INTO adminbot.leadcall_days "
             "(campaign_id, created_at, kind, count, label, status) "
-            "VALUES ($1, $2, 'phones', 0, $3, 'planned') RETURNING id", campaign_id, msk(8), LABEL)
+            "VALUES ($1, $2, 'phones', 0, '', 'planned') RETURNING id", campaign_id, msk(8))
+
+
+def _dec_note(pressed_at):
+    """Примечание декабрьской кампании по умолчанию (`_day` без параметров)."""
+    return note_text(pressed_at, bonus=1000, bonus_expires_at=DEC_EXPIRES, campaign=LABEL)
 
 
 async def _call(pool, day_id, phone10, *, outcome, deal_status=None, finished_at=None):
@@ -143,7 +150,7 @@ async def test_deal_fields_tags_source(pool):
     await _crm(pool, amo, Clock(msk(12))).tick()
 
     [lead] = amo.calls_of("create_lead")
-    assert lead["name"] == LABEL                                   # метка дня
+    assert lead["name"] == LABEL                                   # название кампании
     assert lead["pipeline_id"] == ids.PIPELINE_PRIMARY
     assert lead["status_id"] == ids.PRIM_STAGE_NEW_LEAD           # «Новый лид»
     assert lead["contact_id"] == 501                               # найденный контакт
@@ -158,14 +165,41 @@ async def test_deal_fields_tags_source(pool):
     assert row["deal_status"] == "created"
     assert row["deal_id"] is not None and row["deal_id"] in amo.leads
     assert row["deal_created_at"] == msk(12)
-    assert amo.calls_of("add_note") == [(row["deal_id"], note_text(msk(11, 58)))]
+    assert amo.calls_of("add_note") == [(row["deal_id"], _dec_note(msk(11, 58)))]
 
 
 def test_note_text_exact():
     expected = ("🤖 Автообзвон 14.12 12:05: нажал «1». Начислено 1000 бонусов до 15.01, "
-                "в записи сказано «до конца декабря».")
-    assert note_text(msk(12, 5)) == expected
-    assert note_text(datetime(2026, 12, 14, 9, 5, tzinfo=timezone.utc)) == expected   # по Москве
+                "кампания «Автообзвон — 1 — лиды».")
+    assert _dec_note(msk(12, 5)) == expected
+    # Оба времени — по Москве: 09:05 UTC — 12:05; 20:59:59 UTC 15.01 — 23:59:59 того же дня.
+    assert note_text(datetime(2026, 12, 14, 9, 5, tzinfo=timezone.utc), bonus=1000,
+                     bonus_expires_at=datetime(2027, 1, 15, 20, 59, 59, tzinfo=timezone.utc),
+                     campaign=LABEL) == expected
+    # 21:30 UTC 31.01 — уже 01.02 по Москве.
+    assert note_text(msk(12, 5), bonus=500, campaign="Тест — 7",
+                     bonus_expires_at=datetime(2027, 1, 31, 21, 30, tzinfo=timezone.utc)) == (
+        "🤖 Автообзвон 14.12 12:05: нажал «1». Начислено 500 бонусов до 01.02, "
+        "кампания «Тест — 7».")
+
+
+async def test_deal_name_and_note_from_campaign(pool):
+    """Задача 4: название сделки и примечание — из кампании строки."""
+    day = await _day(pool, "Тест — 7", bonus=500,
+                     bonus_expires_at=datetime(2027, 2, 1, 23, 59, 59, tzinfo=MOSCOW_TZ))
+    call = await _call(pool, day, P1, outcome="pressed_1", finished_at=msk(11, 20, day=15))
+    amo = CrmAmo()
+    amo.contacts = [_contact(501, "+7" + P1)]
+
+    await _crm(pool, amo, Clock(msk(11, 30, day=15))).tick()
+
+    [lead] = amo.calls_of("create_lead")
+    assert lead["name"] == "Тест — 7"
+    row = await _row(pool, call)
+    assert row["deal_status"] == "created"
+    assert amo.calls_of("add_note") == [(row["deal_id"], (
+        "🤖 Автообзвон 15.12 11:20: нажал «1». Начислено 500 бонусов до 01.02, "
+        "кампания «Тест — 7»."))]
 
 
 async def test_deal_gap_10_minutes(pool):
@@ -252,7 +286,7 @@ async def test_retry_after_crash_no_second_deal(pool):
     await _crm(pool, amo, clock).tick()
     row = await _row(pool, call)
     assert len(amo.calls_of("create_lead")) == 1
-    assert amo.calls_of("add_note") == [(row["deal_id"], note_text(msk(9, 1)))]
+    assert amo.calls_of("add_note") == [(row["deal_id"], _dec_note(msk(9, 1)))]
     assert row["deal_status"] == "created" and row["last_error"] is None
 
 
@@ -347,7 +381,7 @@ async def test_save_deal_fails_once_no_second_deal(pool):
     assert len(amo.calls_of("create_lead")) == 1
     assert row["deal_id"] in amo.leads and row["deal_status"] == "created"
     assert row["deal_created_at"] == msk(12)          # когда сделку завели, а не когда записали
-    assert amo.calls_of("add_note") == [(row["deal_id"], note_text(msk(9, 1)))]
+    assert amo.calls_of("add_note") == [(row["deal_id"], _dec_note(msk(9, 1)))]
 
 
 def _flaky_final_status(store, **final):
@@ -393,7 +427,7 @@ async def test_deal_failed_status_not_saved_no_new_amo_request(pool):
     assert len(mail.sent) == 1
 
 
-# --- метка 1000 в «Бонусных баллах» контакта ---
+# --- метка в «Бонусных баллах» контакта: число бонусов кампании ---
 
 async def test_metka_all_contacts(pool):
     day = await _day(pool)
@@ -413,6 +447,20 @@ async def test_metka_all_contacts(pool):
     assert (await _row(pool, answered))["metka_status"] == "done"
     assert (await _row(pool, pressed_2))["metka_status"] == "done"
     assert amo.calls_of("create_lead") == []
+
+
+async def test_metka_uses_campaign_bonus(pool):
+    """Задача 4: в «Бонусных баллах» контакта — бонусы кампании строки, а не 1000."""
+    day = await _day(pool, "Тест — 7", bonus=500,
+                     bonus_expires_at=datetime(2027, 2, 1, 23, 59, 59, tzinfo=MOSCOW_TZ))
+    call = await _call(pool, day, P1, outcome="answered")
+    amo = CrmAmo()
+    amo.contacts = [_contact(611, "+7" + P1)]
+
+    await _crm(pool, amo, Clock(msk(12))).tick()
+
+    assert amo.calls_of("set_contact_number_field") == [(611, ids.FIELD_CONTACT_BONUS, 500)]
+    assert (await _row(pool, call))["metka_status"] == "done"
 
 
 async def test_metka_not_for_pressed_1_or_no_answer(pool):

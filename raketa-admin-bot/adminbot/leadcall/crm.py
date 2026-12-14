@@ -1,4 +1,8 @@
-"""amoCRM автообзвона: сделки нажавшим «1» и метка 1000 (ТЗ 2026-12-12, задача 3).
+"""amoCRM автообзвона: сделки нажавшим «1» и метка бонусов (ТЗ 2026-12-12, задача 3).
+
+Предложение — из кампании строки (ТЗ 2026-12-14 «таблица обзвона», задача 4):
+название сделки — название кампании, в примечании — её бонусы, срок и название,
+в метке — её число бонусов.
 
 `LeadcallCrm.tick` — шаг того же 30-секундного цикла автообзвона
 (`days.LeadcallLoop`), после шага звонков.
@@ -11,8 +15,8 @@
 сделки — «сделка есть, примечания нет»: повтор дописывает только примечание,
 второй сделки не заводит, и 10-минутная пауза к нему не применяется.
 
-Метка. Ответившим без «1» (`answered`, `pressed_2`) — 1000 в поле «Бонусные
-баллы» каждого контакта amoCRM, у которого среди телефонов есть этот номер;
+Метка. Ответившим без «1» (`answered`, `pressed_2`) — бонусы кампании в поле
+«Бонусные баллы» каждого контакта amoCRM, у которого среди телефонов есть этот номер;
 таких контактов нет — `no_contact`. Окна у метки нет.
 
 Сбой — повтор следующим проходом; три подряд — `failed`, по сделке ещё и
@@ -50,7 +54,6 @@ DEAL_FROM = time(10, 0)               # МСК: сделки выпускают�
 DEAL_UNTIL = time(20, 0)              # МСК: до 20:00, дальше ждут утра
 DEAL_GAP = timedelta(seconds=600)     # не чаще одной сделки в 10 минут
 MAX_ATTEMPTS = 3                      # столько сбоев подряд — и строка `failed`
-METKA_BONUS = 1000                    # число в «Бонусных баллах» контакта
 
 DEAL_CREATED = "created"
 DEAL_FAILED = "failed"
@@ -62,11 +65,13 @@ METKA_FAILED = "failed"
 MAIL_LEADCALL_DEAL_FAILED = "leadcall_deal_failed"
 
 
-def note_text(pressed_at: datetime) -> str:
-    """Примечание в сделку: когда нажал «1» (по Москве) и что ему обещано."""
+def note_text(pressed_at: datetime, *, bonus: int, bonus_expires_at: datetime,
+              campaign: str) -> str:
+    """Примечание в сделку: когда нажал «1» и что обещано кампанией (даты по Москве)."""
     when = pressed_at.astimezone(MOSCOW_TZ).strftime("%d.%m %H:%M")
-    return (f"🤖 Автообзвон {when}: нажал «1». Начислено 1000 бонусов до 15.01, "
-            "в записи сказано «до конца декабря».")
+    until = bonus_expires_at.astimezone(MOSCOW_TZ).strftime("%d.%m")
+    return (f"🤖 Автообзвон {when}: нажал «1». Начислено {bonus} бонусов до {until}, "
+            f"кампания «{campaign}».")
 
 
 def deal_failed_text(phone10: str, error: str) -> str:
@@ -158,7 +163,9 @@ class LeadcallCrm:
                 # Номер сделки — в базу сразу: повтор заведёт только примечание.
                 await self.store.save_deal(call.id, deal_id, made[1])
             pressed_at = call.finished_at or call.started_at or now
-            await self.amo.add_note(deal_id, note_text(pressed_at))
+            await self.amo.add_note(deal_id, note_text(
+                pressed_at, bonus=call.bonus, bonus_expires_at=call.bonus_expires_at,
+                campaign=call.label))
             await self.store.set_crm_status(call.id, deal_status=DEAL_CREATED)
         except Exception as exc:                       # noqa: BLE001 — сбой CRM или базы
             await self._deal_failed(call, exc)
@@ -232,7 +239,7 @@ class LeadcallCrm:
             log.error("Автообзвон: звонок №%s — сообщение о несозданной сделке не ушло\n%s",
                       call.id, _trace(exc))
 
-    # --- метка 1000 ---
+    # --- метка: бонусы кампании ---
 
     async def _metka(self) -> None:
         for call in await self.store.pending_metka():
@@ -243,7 +250,7 @@ class LeadcallCrm:
                 contact_ids = await self._contacts_with_phone(call.phone10)
                 for contact_id in contact_ids:
                     await self.amo.set_contact_number_field(
-                        contact_id, field_id=ids.FIELD_CONTACT_BONUS, value=METKA_BONUS)
+                        contact_id, field_id=ids.FIELD_CONTACT_BONUS, value=call.bonus)
                 status = METKA_DONE if contact_ids else METKA_NO_CONTACT
                 await self.store.set_crm_status(call.id, metka_status=status)
             except Exception as exc:                   # noqa: BLE001 — сбой CRM или базы
