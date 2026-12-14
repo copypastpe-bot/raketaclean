@@ -40,7 +40,7 @@ import random
 import traceback
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional
 
 import aiohttp
 
@@ -97,14 +97,14 @@ def precall_error_reason(error: str) -> str:
     return f"не читается база бота для проверки перед звонком. Ошибка: {mask_in_text(error)}"
 
 
-WAITING_UNKNOWN = "неизвестно"   # очередь для письма о паузе не посчиталась
-
-
-def paused_text(reason: str, waiting: Union[int, str]) -> str:
+def paused_text(reason: str, waiting: Optional[int]) -> str:
     """Сообщение владельцу о паузе робота: причина и сколько номеров ждёт в очереди.
 
-    `waiting` — число или `WAITING_UNKNOWN`, если очередь не посчиталась.
+    `waiting` — None, если очередь не посчиталась: тогда без слов про очередь
+    (ответ владельца 15.12).
     """
+    if waiting is None:
+        return f"⛔ Автообзвон на паузе: {reason}. Снять паузу — скажите агенту."
     return (f"⛔ Автообзвон на паузе: {reason}. В очереди ждут: {waiting}. "
             "Снять паузу — скажите агенту.")
 
@@ -179,20 +179,21 @@ class LeadcallEngine:
 
         Пауза пишется первой: тормоз срабатывает, что бы ни случилось дальше. Счётчики
         сбоев обнуляются при любом ответе `pause()`. Очередь считается после записи
-        паузы; сбой подсчёта — в лог, а в письме вместо числа «неизвестно».
+        паузы; сбой подсчёта — в лог, а письмо — без слов про очередь.
         """
         paused = await self.store.pause(reason)
         self._gateway_failures = 0
         self._precall_failures = 0
         if not paused:
             return
-        waiting: Union[int, str]
+        waiting: Optional[int]
         try:
             waiting = await self.store.waiting_count()
         except Exception as exc:                       # noqa: BLE001 — пауза уже стоит
             log.error("Автообзвон: очередь для письма о паузе не посчитана\n%s", _trace(exc))
-            waiting = WAITING_UNKNOWN
-        log.error("Автообзвон на паузе: %s. В очереди ждут: %s", reason, waiting)
+            waiting = None
+        log.error("Автообзвон на паузе: %s. В очереди ждут: %s", reason,
+                  "не посчитано" if waiting is None else waiting)
         await self.mail.send(paused_text(reason, waiting), kind=MAIL_LEADCALL_PAUSED, ref=ref)
 
     # --- идущий звонок ---

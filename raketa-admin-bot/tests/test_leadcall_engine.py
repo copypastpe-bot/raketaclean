@@ -901,7 +901,7 @@ async def test_pause_counts_only_after_resume(pool):
 
 
 async def test_pause_set_when_queue_count_fails(pool, caplog):
-    """Очередь не посчиталась — пауза всё равно стоит, письмо уходит со словом «неизвестно».
+    """Очередь не посчиталась — пауза всё равно стоит, письмо уходит без слов про очередь.
 
     Счётчики сбоев обнуляются при любом ответе `pause()`: и когда пауза поставлена,
     и когда она уже стояла (тогда — молча, без второго письма и без подсчёта очереди).
@@ -924,7 +924,7 @@ async def test_pause_set_when_queue_count_fails(pool, caplog):
     assert (engine._gateway_failures, engine._precall_failures) == (0, 0)
     assert engine.mail.sent == [(
         "⛔ Автообзвон на паузе: АТС три звонка подряд не довела до итога. "
-        "В очереди ждут: неизвестно. Снять паузу — скажите агенту.", MAIL_LEADCALL_PAUSED, 7)]
+        "Снять паузу — скажите агенту.", MAIL_LEADCALL_PAUSED, 7)]
     assert "ConnectionError" in caplog.text and "…0001" in caplog.text
     assert "9990000001" not in caplog.text
 
