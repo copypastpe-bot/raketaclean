@@ -189,6 +189,19 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
             )
         return [tuple(row) for row in rows]
 
+    async def _set_requires_connection(self, client_id: int) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE clients SET wahelp_requires_connection = true WHERE id = $1", client_id,
+            )
+
+    async def _requires_connection(self) -> list[tuple]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id, wahelp_requires_connection FROM clients ORDER BY id"
+            )
+        return [tuple(row) for row in rows]
+
     async def _order_awaiting_rating(self, client_id: int) -> int:
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
@@ -287,13 +300,39 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual((await self._statuses(client_id))["max2"], "priority")
 
+    # --- пометка «нет ни одного мессенджера» (Р-35 п. 1) ---
+
+    async def test_message_clears_requires_connection(self):
+        client_id = await self._client(channels=(
+            ("wa", "dead", 11), ("tg", "dead", 22), ("max", "dead", 33),
+        ))
+        await self._set_requires_connection(client_id)
+
+        await bot.handle_wahelp_inbound(_payload(UUID_WA))
+
+        self.assertEqual(await self._requires_connection(), [(client_id, False)])
+        self.assertEqual((await self._statuses(client_id))["wa"], "priority")
+
+    async def test_rule_off_keeps_requires_connection(self):
+        client_id = await self._client(channels=(
+            ("wa", "dead", 11), ("tg", "dead", 22), ("max", "dead", 33),
+        ))
+        await self._set_requires_connection(client_id)
+
+        with mock.patch.object(wd, "MAIN_CHANNEL_RULE_ENABLED", False):
+            await bot.handle_wahelp_inbound(_payload(UUID_WA))
+
+        self.assertEqual(await self._requires_connection(), [(client_id, True)])
+
     # --- строки не меняются ---
 
     async def test_unknown_sender_untouched(self):
-        await self._client(channels=(
+        client_id = await self._client(channels=(
             ("wa", "priority", 11), ("tg", "empty", None), ("max2", "empty", 4242),
         ))
+        await self._set_requires_connection(client_id)
         before = await self._snapshot()
+        flags_before = await self._requires_connection()
 
         await bot.handle_wahelp_inbound(_payload(UUID_MAX2, phone="+7 999 000-00-00", user_id=9999))
         # Код собеседника не число — его как будто нет (решение координатора).
@@ -301,6 +340,7 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
         await bot.handle_wahelp_inbound(_payload(UUID_MAX2, phone=None))
 
         self.assertEqual(await self._snapshot(), before)
+        self.assertEqual(await self._requires_connection(), flags_before)
 
     async def test_unmapped_channel_untouched(self):
         # П. 1 «На что смотреть»: канал не из карты — строки не меняются.

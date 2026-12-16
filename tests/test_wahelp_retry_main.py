@@ -211,6 +211,109 @@ class RetryKeepsMainChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wa["last_error_code"], "sent_timeout")
         self.assertEqual(max2["status"], "priority")
 
+    # --- два зависания основного подряд (Р-35 п. 2) ---
+
+    async def test_second_hang_drops_main(self):
+        self._start(self._flags(rule=True))
+        async with self.pool.acquire() as conn:
+            client_id = await self._max2_main_client(conn)
+            await bot._mark_hung_channel(conn, client_id, "max2")
+            first = await self._row(conn, client_id, "max2")
+            await bot._mark_hung_channel(conn, client_id, "max2")
+            second = await self._row(conn, client_id, "max2")
+        self.assertEqual(first["status"], "priority")
+        self.assertEqual(second["status"], "unavailable")
+        self.assertIsNone(second["priority_set_at"])
+        self.assertIsNotNone(second["unavailable_set_at"])
+        self.assertEqual(second["last_error_code"], "sent_timeout")
+
+    async def test_delivery_between_hangs_keeps_main(self):
+        self._start(self._flags(rule=True))
+        async with self.pool.acquire() as conn:
+            client_id = await self._max2_main_client(conn)
+            await self._sent_message(conn, client_id, "clients_max2", "late-max2-1")
+            await bot._mark_hung_channel(conn, client_id, "max2")
+        # «Доставлено» по основному пришло после первого зависания — счёт с нуля.
+        await outbox.apply_provider_status_update(
+            self.pool, {"data": {"id": "late-max2-1", "status": "delivered"}},
+        )
+        async with self.pool.acquire() as conn:
+            await bot._mark_hung_channel(conn, client_id, "max2")
+            max2 = await self._row(conn, client_id, "max2")
+        self.assertEqual(max2["status"], "priority")
+        self.assertIsNotNone(max2["priority_set_at"])
+        self.assertEqual(max2["last_error_code"], "sent_timeout")
+
+    async def test_client_message_between_hangs_keeps_main(self):
+        self._start(self._flags(rule=True))
+        async with self.pool.acquire() as conn:
+            client_id = await self._max2_main_client(conn)
+            await bot._mark_hung_channel(conn, client_id, "max2")
+            # Клиент написал из нового MAX — счёт с нуля.
+            await wd.mark_client_main_channel(conn, client_id, "clients_max2", None)
+            await bot._mark_hung_channel(conn, client_id, "max2")
+            max2 = await self._row(conn, client_id, "max2")
+        self.assertEqual(max2["status"], "priority")
+        self.assertIsNotNone(max2["priority_set_at"])
+        self.assertEqual(max2["last_error_code"], "sent_timeout")
+
+    # --- гонка: клиент написал между решением и записью (замечание №1) ---
+
+    async def _race_on_first_update(self, conn, client_id: int):
+        """Соединение, где перед первой записью в `client_channels` клиент пишет из нового MAX
+        (`mark_client_main_channel` с другого соединения): решение «трогать ли основной»,
+        принятое отдельным чтением до записи, этого не увидит."""
+        pool = self.pool
+
+        class RaceConn:
+            fired = False
+
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+            async def _hook(self, sql):
+                if not RaceConn.fired and "UPDATE client_channels" in sql:
+                    RaceConn.fired = True
+                    async with pool.acquire() as other:
+                        await wd.mark_client_main_channel(other, client_id, "clients_max2", None)
+
+            async def execute(self, sql, *args):
+                await self._hook(sql)
+                return await conn.execute(sql, *args)
+
+            async def fetchval(self, sql, *args):
+                await self._hook(sql)
+                return await conn.fetchval(sql, *args)
+
+        return RaceConn()
+
+    async def _wa_main_client(self, conn) -> int:
+        client_id = await self._client(conn)
+        await self._channel(conn, client_id, "wa", "priority", user_id=11)
+        await self._channel(conn, client_id, "max2", "empty", user_id=555)
+        return client_id
+
+    async def test_success_race_keeps_new_main(self):
+        self._start(self._flags(rule=True))
+        async with self.pool.acquire() as conn:
+            client_id = await self._wa_main_client(conn)
+            race = await self._race_on_first_update(conn, client_id)
+            await wd._resolve_dead_channel(race, client_id, "clients_max2")
+            max2 = await self._row(conn, client_id, "max2")
+            wa = await self._row(conn, client_id, "wa")
+        self.assertEqual(max2["status"], "priority")
+        self.assertEqual(wa["status"], "empty")
+
+    async def test_rate_limit_race_keeps_new_main(self):
+        self._start(self._flags(rule=True))
+        async with self.pool.acquire() as conn:
+            client_id = await self._wa_main_client(conn)
+            race = await self._race_on_first_update(conn, client_id)
+            await wd._mark_rate_limited(race, client_id, "clients_max2", RATE_LIMIT_TEXT)
+            max2 = await self._row(conn, client_id, "max2")
+        self.assertEqual(max2["status"], "priority")
+        self.assertIsNone(max2["unavailable_set_at"])
+
     async def test_retry_skips_main(self):
         self._start(self._flags(rule=True))
         send = mock.AsyncMock(
@@ -221,7 +324,6 @@ class RetryKeepsMainChannelTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(bot, "WAHELP_CLIENTS_MAX_ENABLED", False),
             mock.patch.object(bot, "MOSCOW_TZ", _midday_tz()),
             mock.patch.object(bot, "send_via_channel", send),
-            mock.patch.object(bot.asyncio, "sleep", _sleep_stops_loop),
         ])
         async with self.pool.acquire() as conn:
             client_id = await self._max2_main_client(conn)
@@ -229,7 +331,9 @@ class RetryKeepsMainChannelTests(unittest.IsolatedAsyncioTestCase):
                 conn, client_id, "clients_max2", "first-max2-1",
                 sent_at=datetime.now(timezone.utc) - timedelta(minutes=15),
             )
-        with self.assertRaises(_StopRetryLoop):
+        # Сон подменён только на время повтора: закрытие пула в очистке спит по-настоящему.
+        with mock.patch.object(bot.asyncio, "sleep", _sleep_stops_loop), \
+                self.assertRaises(_StopRetryLoop):
             await bot.retry_pending_sent_messages()
         async with self.pool.acquire() as conn:
             max2 = await self._row(conn, client_id, "max2")

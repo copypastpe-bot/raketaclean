@@ -888,17 +888,26 @@ async def _touch_channel_attempt(conn: asyncpg.Connection, client_id: int, chann
     )
 
 
-async def _touch_channel_error(conn: asyncpg.Connection, client_id: int, channel: ChannelKind, error_code: str) -> None:
+async def _touch_channel_error(
+    conn: asyncpg.Connection,
+    client_id: int,
+    channel: ChannelKind,
+    error_code: str,
+    *,
+    only_main: bool = False,
+) -> None:
     key = CHANNEL_TO_KEY.get(channel)
     if not key:
         return
+    # only_main: только если строка основная — условием в самой команде (Р-32).
+    only_main_sql = " AND status = 'priority'" if only_main else ""
     await conn.execute(
-        """
+        f"""
         UPDATE client_channels
         SET last_error_at = NOW(),
             last_error_code = $3,
             updated_at = NOW()
-        WHERE client_id = $1 AND channel = $2
+        WHERE client_id = $1 AND channel = $2{only_main_sql}
         """,
         client_id,
         key,
@@ -913,11 +922,16 @@ async def _set_channel_status(
     status: str,
     *,
     error_code: str | None = None,
+    keep_main: bool = False,
 ) -> None:
     key = CHANNEL_TO_KEY.get(channel)
     if not key:
         return
     now = datetime.now(timezone.utc)
+    # keep_main (правило основного канала, Р-32): `empty` и `unavailable` не трогают
+    # основную строку — условием в той же команде, без отдельного чтения статуса,
+    # чтобы сообщение клиента между чтением и записью не затёрлось.
+    keep_main_sql = " AND status <> 'priority'" if keep_main else ""
     if status == "priority":
         row = await conn.fetchrow(
             """
@@ -979,7 +993,7 @@ async def _set_channel_status(
 
     if status == "unavailable":
         await conn.execute(
-            """
+            f"""
             UPDATE client_channels
             SET status = 'unavailable',
                 unavailable_set_at = $3,
@@ -987,7 +1001,7 @@ async def _set_channel_status(
                 last_error_code = COALESCE($4, last_error_code),
                 priority_set_at = NULL,
                 updated_at = NOW()
-            WHERE client_id = $1 AND channel = $2
+            WHERE client_id = $1 AND channel = $2{keep_main_sql}
             """,
             client_id,
             key,
@@ -998,11 +1012,11 @@ async def _set_channel_status(
 
     if status == "empty":
         await conn.execute(
-            """
+            f"""
             UPDATE client_channels
             SET status = 'empty',
                 updated_at = NOW()
-            WHERE client_id = $1 AND channel = $2
+            WHERE client_id = $1 AND channel = $2{keep_main_sql}
             """,
             client_id,
             key,
@@ -1020,7 +1034,9 @@ async def mark_client_main_channel(
     Одной транзакцией: строка канала заводится, если её нет, и становится
     `priority` из любого статуса, в том числе `dead` и `unavailable`; код
     собеседника — новый, а если не пришёл, прежний. Прочие основные клиента —
-    в `empty`. `clients.wahelp_preferred_channel` не трогается.
+    в `empty`. Пометка «нет ни одного мессенджера» (`clients.wahelp_requires_connection`)
+    снимается, как при удачной отправке (`_persist_user_id`), — только если стоит (Р-35 п. 1).
+    `clients.wahelp_preferred_channel` не трогается.
     """
     key = CHANNEL_TO_KEY[channel]
     async with conn.transaction():
@@ -1048,6 +1064,15 @@ async def mark_client_main_channel(
             """,
             client_id,
             key,
+        )
+        await conn.execute(
+            """
+            UPDATE clients
+            SET wahelp_requires_connection=false,
+                last_updated = NOW()
+            WHERE id=$1 AND wahelp_requires_connection
+            """,
+            client_id,
         )
 
 
@@ -1115,38 +1140,23 @@ async def _mark_channel_dead(
     await _set_channel_status(conn, contact.client_id, channel, "dead", error_code=reason)
 
 
-async def _keeps_main_channel(conn: asyncpg.Connection, client_id: int, channel: ChannelKind) -> bool:
-    """Правило основного канала (Р-32) включено и канал у клиента основной (`priority`)."""
-    if not MAIN_CHANNEL_RULE_ENABLED:
-        return False
-    key = CHANNEL_TO_KEY.get(channel)
-    if not key:
-        return False
-    status = await conn.fetchval(
-        """
-        SELECT status
-        FROM client_channels
-        WHERE client_id = $1 AND channel = $2
-        """,
-        client_id,
-        key,
-    )
-    return (status or "").lower() == "priority"
-
-
 async def _resolve_dead_channel(conn: asyncpg.Connection, client_id: int, channel: ChannelKind) -> None:
-    # Р-32: при правиле основного канала удачная отправка основной не снимает.
-    if await _keeps_main_channel(conn, client_id, channel):
-        return
-    await _set_channel_status(conn, client_id, channel, "empty")
+    # Р-32: при правиле основного канала удачная отправка основной не снимает
+    # (условием в самой команде, `keep_main`).
+    await _set_channel_status(conn, client_id, channel, "empty", keep_main=MAIN_CHANNEL_RULE_ENABLED)
 
 
 async def _mark_rate_limited(conn: asyncpg.Connection, client_id: int, channel: ChannelKind, error_code: str) -> None:
-    """«Слишком много попыток»: канал в `unavailable`; основной при правиле Р-32 — только отметка ошибки."""
-    if await _keeps_main_channel(conn, client_id, channel):
-        await _touch_channel_error(conn, client_id, channel, error_code)
+    """«Слишком много попыток»: канал в `unavailable`; основной при правиле Р-32 — только отметка ошибки.
+
+    При правиле обе команды решают по статусу строки в момент записи: основная —
+    только ошибка, прочие — `unavailable`.
+    """
+    if not MAIN_CHANNEL_RULE_ENABLED:
+        await _set_channel_status(conn, client_id, channel, "unavailable", error_code=error_code)
         return
-    await _set_channel_status(conn, client_id, channel, "unavailable", error_code=error_code)
+    await _touch_channel_error(conn, client_id, channel, error_code, only_main=True)
+    await _set_channel_status(conn, client_id, channel, "unavailable", error_code=error_code, keep_main=True)
 
 
 async def _handle_messenger_missing(

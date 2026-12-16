@@ -7017,27 +7017,17 @@ async def send_daily_reports() -> None:
 async def _mark_hung_channel(conn: asyncpg.Connection, client_id: int, channel_key: str) -> None:
     """Письмо по каналу 10 минут без «доставлено» (повтор): пометить канал.
 
-    Правило основного канала (Р-32) включено — строка `priority` остаётся основной
-    со своим `priority_set_at`, пишется только ошибка `sent_timeout`. Правило
-    выключено и прочие строки — `unavailable` со сбросом `priority_set_at`, как раньше.
+    Правило основного канала (Р-32) выключено — `unavailable` со сбросом
+    `priority_set_at`, как раньше. Правило включено: строка `priority` при первом
+    зависании остаётся основной со своим `priority_set_at`, пишется только ошибка
+    `sent_timeout`; второе зависание подряд — прошлое (`last_error_code = 'sent_timeout'`)
+    позже последнего «доставлено» (`last_success_at`) и позже того, как канал стал
+    основным (`priority_set_at`, его ставят и «доставлено», и сообщение клиента), —
+    снимает основной, как раньше (Р-35 п. 2). Прочие строки — `unavailable`.
+    Решение «трогать ли строку» — условием в самих командах, без отдельного
+    чтения: сообщение клиента между чтением и записью не затрёт основной.
     """
-    if wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED:
-        kept = await conn.fetchval(
-            """
-            UPDATE client_channels
-            SET last_error_at = NOW(),
-                last_error_code = 'sent_timeout',
-                updated_at = NOW()
-            WHERE client_id = $1 AND channel = $2 AND status = 'priority'
-            RETURNING 1
-            """,
-            client_id,
-            channel_key,
-        )
-        if kept:
-            return
-    await conn.execute(
-        """
+    unavailable_sql = """
         UPDATE client_channels
         SET status = 'unavailable',
             unavailable_set_at = NOW(),
@@ -7046,6 +7036,31 @@ async def _mark_hung_channel(conn: asyncpg.Connection, client_id: int, channel_k
             priority_set_at = NULL,
             updated_at = NOW()
         WHERE client_id = $1 AND channel = $2
+        """
+    if not wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED:
+        await conn.execute(unavailable_sql, client_id, channel_key)
+        return
+    dropped = await conn.fetchval(
+        unavailable_sql
+        + """
+          AND (status <> 'priority'
+               OR (last_error_code = 'sent_timeout'
+                   AND (last_success_at IS NULL OR last_error_at > last_success_at)
+                   AND (priority_set_at IS NULL OR last_error_at > priority_set_at)))
+        RETURNING 1
+        """,
+        client_id,
+        channel_key,
+    )
+    if dropped:
+        return
+    await conn.execute(
+        """
+        UPDATE client_channels
+        SET last_error_at = NOW(),
+            last_error_code = 'sent_timeout',
+            updated_at = NOW()
+        WHERE client_id = $1 AND channel = $2 AND status = 'priority'
         """,
         client_id,
         channel_key,
