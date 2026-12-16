@@ -531,7 +531,7 @@ async def send_with_rules(
             elif _is_rate_limit_error(exc):
                 logger.warning("Rate limit for %s %s: %s", contact.recipient_kind, contact.client_id, exc)
                 if contact.recipient_kind == "client":
-                    await _set_channel_status(conn, contact.client_id, channel, "unavailable", error_code=str(exc))
+                    await _mark_rate_limited(conn, contact.client_id, channel, str(exc))
             elif contact.recipient_kind == "client":
                 await _touch_channel_error(conn, contact.client_id, channel, str(exc))
             failed_channels.append(channel)
@@ -594,7 +594,7 @@ async def send_via_channel(
         elif _is_rate_limit_error(exc):
             logger.warning("Rate limit for %s %s: %s", contact.recipient_kind, contact.client_id, exc)
             if contact.recipient_kind == "client":
-                await _set_channel_status(conn, contact.client_id, channel, "unavailable", error_code=str(exc))
+                await _mark_rate_limited(conn, contact.client_id, channel, str(exc))
         elif contact.recipient_kind == "client":
             await _touch_channel_error(conn, contact.client_id, channel, str(exc))
         raise
@@ -1115,8 +1115,38 @@ async def _mark_channel_dead(
     await _set_channel_status(conn, contact.client_id, channel, "dead", error_code=reason)
 
 
+async def _keeps_main_channel(conn: asyncpg.Connection, client_id: int, channel: ChannelKind) -> bool:
+    """Правило основного канала (Р-32) включено и канал у клиента основной (`priority`)."""
+    if not MAIN_CHANNEL_RULE_ENABLED:
+        return False
+    key = CHANNEL_TO_KEY.get(channel)
+    if not key:
+        return False
+    status = await conn.fetchval(
+        """
+        SELECT status
+        FROM client_channels
+        WHERE client_id = $1 AND channel = $2
+        """,
+        client_id,
+        key,
+    )
+    return (status or "").lower() == "priority"
+
+
 async def _resolve_dead_channel(conn: asyncpg.Connection, client_id: int, channel: ChannelKind) -> None:
+    # Р-32: при правиле основного канала удачная отправка основной не снимает.
+    if await _keeps_main_channel(conn, client_id, channel):
+        return
     await _set_channel_status(conn, client_id, channel, "empty")
+
+
+async def _mark_rate_limited(conn: asyncpg.Connection, client_id: int, channel: ChannelKind, error_code: str) -> None:
+    """«Слишком много попыток»: канал в `unavailable`; основной при правиле Р-32 — только отметка ошибки."""
+    if await _keeps_main_channel(conn, client_id, channel):
+        await _touch_channel_error(conn, client_id, channel, error_code)
+        return
+    await _set_channel_status(conn, client_id, channel, "unavailable", error_code=error_code)
 
 
 async def _handle_messenger_missing(

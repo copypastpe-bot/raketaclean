@@ -1,8 +1,8 @@
 # Карта функций `crm/wahelp_dispatcher.py`
 
 Дата: 2026-12-16
-Файл: `crm/wahelp_dispatcher.py`, строк: 1265
-Объявлений верхнего уровня (`grep -cE "^(async def|def|class) " crm/wahelp_dispatcher.py`): 47.
+Файл: `crm/wahelp_dispatcher.py`, строк: 1297
+Объявлений верхнего уровня (`grep -cE "^(async def|def|class) " crm/wahelp_dispatcher.py`): 49.
 
 Маршрутизация писем клиентам и лидам через Wahelp: выбор канала (WhatsApp → Telegram → новый MAX →
 старый MAX), статусы каналов клиента в `client_channels` (`priority` / `empty` / `unavailable` /
@@ -56,8 +56,10 @@
 | 1070 | `_client_channel_user_id` | Адрес клиента в канале из его строки `client_channels` |
 | 1087 | `_get_dead_channels` | Мёртвые каналы контакта (для не-клиентов — пусто) |
 | 1107 | `_mark_channel_dead` | Пометить канал клиента `dead` |
-| 1118 | `_resolve_dead_channel` | Вернуть канал в `empty` после удачной отправки |
-| 1122 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
-| 1133 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
-| 1148 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
-| 1228 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |
+| 1118 | `_keeps_main_channel` | Правило основного (`MAIN_CHANNEL_RULE_ENABLED`, Р-32) включено и канал у клиента `priority` — его статус после отправки не трогаем |
+| 1137 | `_resolve_dead_channel` | Вернуть канал в `empty` после удачной отправки (`send_with_rules`, `send_via_channel`); основной при правиле Р-32 — без изменений |
+| 1144 | `_mark_rate_limited` | «Слишком много попыток» (`send_with_rules`, `send_via_channel`): канал в `unavailable`; основной при правиле Р-32 — только `_touch_channel_error` |
+| 1152 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
+| 1163 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
+| 1178 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
+| 1258 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |

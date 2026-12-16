@@ -7014,6 +7014,44 @@ async def send_daily_reports() -> None:
         await _mark_daily_job_run(conn, "daily_reports", now_utc)
 
 
+async def _mark_hung_channel(conn: asyncpg.Connection, client_id: int, channel_key: str) -> None:
+    """Письмо по каналу 10 минут без «доставлено» (повтор): пометить канал.
+
+    Правило основного канала (Р-32) включено — строка `priority` остаётся основной
+    со своим `priority_set_at`, пишется только ошибка `sent_timeout`. Правило
+    выключено и прочие строки — `unavailable` со сбросом `priority_set_at`, как раньше.
+    """
+    if wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED:
+        kept = await conn.fetchval(
+            """
+            UPDATE client_channels
+            SET last_error_at = NOW(),
+                last_error_code = 'sent_timeout',
+                updated_at = NOW()
+            WHERE client_id = $1 AND channel = $2 AND status = 'priority'
+            RETURNING 1
+            """,
+            client_id,
+            channel_key,
+        )
+        if kept:
+            return
+    await conn.execute(
+        """
+        UPDATE client_channels
+        SET status = 'unavailable',
+            unavailable_set_at = NOW(),
+            last_error_at = NOW(),
+            last_error_code = 'sent_timeout',
+            priority_set_at = NULL,
+            updated_at = NOW()
+        WHERE client_id = $1 AND channel = $2
+        """,
+        client_id,
+        channel_key,
+    )
+
+
 async def retry_pending_sent_messages() -> None:
     if pool is None:
         return
@@ -7059,23 +7097,10 @@ async def retry_pending_sent_messages() -> None:
                 continue
             for row in rows:
                 async with pool.acquire() as conn:
-                    # mark current channel as unavailable after long sent
+                    # mark current channel as unavailable after long sent (основной при правиле Р-32 остаётся)
                     channel_key = wahelp_dispatcher.CHANNEL_TO_KEY.get(row["channel"])
                     if channel_key:
-                        await conn.execute(
-                            """
-                            UPDATE client_channels
-                            SET status = 'unavailable',
-                                unavailable_set_at = NOW(),
-                                last_error_at = NOW(),
-                                last_error_code = 'sent_timeout',
-                                priority_set_at = NULL,
-                                updated_at = NOW()
-                            WHERE client_id = $1 AND channel = $2
-                            """,
-                            row["client_id"],
-                            channel_key,
-                        )
+                        await _mark_hung_channel(conn, row["client_id"], channel_key)
                     await conn.execute(
                         "UPDATE notification_messages SET retry_attempted = true, updated_at = NOW() WHERE id = $1",
                         row["id"],
