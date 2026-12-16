@@ -1,7 +1,7 @@
 # Карта функций `notifications/outbox.py`
 
 Дата: 2026-10-14
-Файл: `notifications/outbox.py`, строк: 803
+Файл: `notifications/outbox.py`, строк: 805
 Объявлений верхнего уровня (`grep -cE "^(async def|def|class) " notifications/outbox.py`): 22.
 
 Очередь писем клиентам `notification_outbox`: схема, постановка, выборка работником
@@ -31,5 +31,5 @@
 | 550 | `_normalize_status` | Статус доставки Wahelp → `sent` / `delivered` / `read` / `failed` (в том числе по имени события) |
 | 574 | `_parse_timestamp` | Время из вебхука (datetime, число секунд или строка) в UTC |
 | 600 | `_status_priority` | Старшинство статуса: более ранний статус не перезаписывает более поздний |
-| 606 | `_map_channel_to_key` | Канал Wahelp (`clients_wa/tg/max`) → ключ `wa/tg/max` |
-| 616 | `apply_provider_status_update` | Вебхук статуса: обновить `notification_messages` или `lead_logs` (время доставки/прочтения/сбоя), канал клиента |
+| 606 | `_map_channel_to_key` | Канал Wahelp (`clients_wa/tg/max/max2`) → ключ `wa/tg/max/max2` |
+| 618 | `apply_provider_status_update` | Вебхук статуса: обновить `notification_messages` или `lead_logs` (время доставки/прочтения/сбоя), канал клиента |

@@ -6,6 +6,8 @@ Current priority:
 - For clients, WhatsApp (clients_wa) has priority; Telegram (clients_tg) is fallback.
 - MAX (clients_max) is enabled by default (WAHELP_CLIENTS_MAX_ENABLED) and used as an extra
   fallback; promo events are excluded from MAX unless WAHELP_CLIENTS_MAX_PROMO_ENABLED is on.
+- Second MAX (clients_max2, row key `max2`) is off by default (WAHELP_CLIENTS_MAX2_ENABLED);
+  when on it goes before the old MAX: WA -> TG -> MAX2 -> MAX. Promo rule is the same as MAX.
 - For leads, only the Telegram leads channel is available.
 - If neither channel returns a user_id (messenger not connected), mark the contact as requiring bot connection.
 """
@@ -43,6 +45,9 @@ logger = logging.getLogger(__name__)
 TELEGRAM_CHANNEL: ChannelKind = "clients_tg"
 WHATSAPP_CHANNEL: ChannelKind = "clients_wa"
 MAX_CHANNEL: ChannelKind = "clients_max"
+# Второй MAX — MAX основного номера компании (Р-32). Адрес клиента в нём живёт
+# только в client_channels (строка `max2`), колонки в clients для него нет.
+MAX2_CHANNEL: ChannelKind = "clients_max2"
 LEADS_CHANNEL: ChannelKind = "leads"
 MAX_CHANNEL_ENABLED = (os.getenv("WAHELP_CLIENTS_MAX_ENABLED", "1") or "").strip().lower() in {
     "1",
@@ -56,14 +61,26 @@ MAX_PROMO_ENABLED = (os.getenv("WAHELP_CLIENTS_MAX_PROMO_ENABLED", "1") or "").s
     "yes",
     "on",
 }
-CHANNEL_ORDER: list[ChannelKind] = [WHATSAPP_CHANNEL, TELEGRAM_CHANNEL]
-if MAX_CHANNEL_ENABLED:
-    CHANNEL_ORDER.append(MAX_CHANNEL)
+MAX2_CHANNEL_ENABLED = (os.getenv("WAHELP_CLIENTS_MAX2_ENABLED", "0") or "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+# Правило основного канала по сообщению клиента (Р-32); читают задачи 3 и 4.
+MAIN_CHANNEL_RULE_ENABLED = (os.getenv("WAHELP_MAIN_CHANNEL_RULE_ENABLED", "0") or "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 CHANNEL_TO_KEY: dict[ChannelKind, str] = {
     WHATSAPP_CHANNEL: "wa",
     TELEGRAM_CHANNEL: "tg",
     MAX_CHANNEL: "max",
+    MAX2_CHANNEL: "max2",
 }
+KEY_TO_CHANNEL: dict[str, ChannelKind] = {key: channel for channel, key in CHANNEL_TO_KEY.items()}
 RATE_LIMIT_UNAVAILABLE_TTL = timedelta(minutes=10)
 
 CLIENT_BOT_TOKEN = os.getenv("CLIENT_BOT_TOKEN")
@@ -151,12 +168,29 @@ def is_promo_event(event_key: str | None) -> bool:
     return any(event_key.startswith(prefix) for prefix in PROMO_EVENT_PREFIXES)
 
 
+def is_channel_enabled(channel: ChannelKind) -> bool:
+    """Канал включён своим выключателем (флаги читаются в момент вызова)."""
+    if channel == MAX2_CHANNEL:
+        return MAX2_CHANNEL_ENABLED
+    if channel == MAX_CHANNEL:
+        return MAX_CHANNEL_ENABLED
+    return True
+
+
+def client_channel_order() -> list[ChannelKind]:
+    """Цепочка клиента по текущим флагам: WhatsApp → Telegram → новый MAX → старый MAX."""
+    return [
+        channel
+        for channel in (WHATSAPP_CHANNEL, TELEGRAM_CHANNEL, MAX2_CHANNEL, MAX_CHANNEL)
+        if is_channel_enabled(channel)
+    ]
+
+
 def is_channel_allowed_for_event(channel: ChannelKind, event_key: str | None) -> bool:
-    if channel != MAX_CHANNEL:
-        return True
-    if not MAX_CHANNEL_ENABLED:
+    if not is_channel_enabled(channel):
         return False
-    if is_promo_event(event_key) and not MAX_PROMO_ENABLED:
+    # Промо и поздравления в оба MAX — по одному выключателю промо старого MAX.
+    if channel in (MAX_CHANNEL, MAX2_CHANNEL) and is_promo_event(event_key) and not MAX_PROMO_ENABLED:
         return False
     return True
 
@@ -542,6 +576,8 @@ async def send_via_channel(
             user_id = contact.tg_user_id
         elif channel == MAX_CHANNEL:
             user_id = contact.max_user_id
+        elif channel == MAX2_CHANNEL and contact.recipient_kind == "client":
+            user_id = await _client_channel_user_id(conn, contact.client_id, channel)
         if user_id:
             response = await send_text_message(channel, user_id=user_id, text=send_text)
         else:
@@ -735,18 +771,18 @@ async def _fetch_client_channel_rows(
             )
     result: dict[ChannelKind, Mapping[str, Any]] = {}
     for row in rows:
-        channel_key = row["channel"]
-        if channel_key == "wa":
-            result[WHATSAPP_CHANNEL] = row
-        elif channel_key == "tg":
-            result[TELEGRAM_CHANNEL] = row
-        elif channel_key == "max":
-            result[MAX_CHANNEL] = row
+        channel_kind = KEY_TO_CHANNEL.get(row["channel"])
+        if channel_kind:
+            result[channel_kind] = row
     # Ensure missing channels exist
     missing: list[tuple[str, ChannelKind]] = []
     for channel_kind, key in CHANNEL_TO_KEY.items():
-        if channel_kind not in result:
-            missing.append((key, channel_kind))
+        if channel_kind in result:
+            continue
+        # Выключенный новый MAX строку не заводит: бот ведёт себя ровно как сейчас.
+        if channel_kind == MAX2_CHANNEL and not MAX2_CHANNEL_ENABLED:
+            continue
+        missing.append((key, channel_kind))
     for key, channel_kind in missing:
         await conn.execute(
             """
@@ -769,13 +805,9 @@ async def _fetch_client_channel_rows(
         )
         result.clear()
         for row in rows:
-            channel_key = row["channel"]
-            if channel_key == "wa":
-                result[WHATSAPP_CHANNEL] = row
-            elif channel_key == "tg":
-                result[TELEGRAM_CHANNEL] = row
-            elif channel_key == "max":
-                result[MAX_CHANNEL] = row
+            channel_kind = KEY_TO_CHANNEL.get(row["channel"])
+            if channel_kind:
+                result[channel_kind] = row
     return result
 
 
@@ -796,7 +828,7 @@ def _available_empty_channels(
     event_key: str | None = None,
 ) -> list[ChannelKind]:
     available: list[ChannelKind] = []
-    for channel in CHANNEL_ORDER:
+    for channel in client_channel_order():
         if not is_channel_allowed_for_event(channel, event_key):
             continue
         row = rows.get(channel)
@@ -992,6 +1024,24 @@ async def _is_channel_dead(conn: asyncpg.Connection, client_id: int, channel: Ch
     )
     return (status or "").lower() == "dead"
 
+
+async def _client_channel_user_id(conn: asyncpg.Connection, client_id: int, channel: ChannelKind) -> int | None:
+    """Адрес клиента в канале из его строки client_channels (у нового MAX он только там)."""
+    key = CHANNEL_TO_KEY.get(channel)
+    if not key:
+        return None
+    user_id = await conn.fetchval(
+        """
+        SELECT wahelp_user_id
+        FROM client_channels
+        WHERE client_id = $1 AND channel = $2
+        """,
+        client_id,
+        key,
+    )
+    return int(user_id) if user_id else None
+
+
 async def _get_dead_channels(conn: asyncpg.Connection, contact: ClientContact) -> set[ChannelKind]:
     if contact.recipient_kind != "client":
         return set()
@@ -1006,12 +1056,9 @@ async def _get_dead_channels(conn: asyncpg.Connection, contact: ClientContact) -
     )
     result: set[ChannelKind] = set()
     for row in rows:
-        if row["channel"] == "wa":
-            result.add(WHATSAPP_CHANNEL)
-        elif row["channel"] == "tg":
-            result.add(TELEGRAM_CHANNEL)
-        elif row["channel"] == "max":
-            result.add(MAX_CHANNEL)
+        channel_kind = KEY_TO_CHANNEL.get(row["channel"])
+        if channel_kind:
+            result.add(channel_kind)
     return result
 
 
@@ -1084,20 +1131,34 @@ async def _persist_user_id(
         column = "wahelp_user_id_tg"
     elif channel == MAX_CHANNEL:
         column = "wahelp_user_id_max"
+    elif channel == MAX2_CHANNEL:
+        # У нового MAX колонки в clients нет: адрес пишем только в client_channels ниже.
+        column = None
     else:
         raise ValueError(f"Unknown channel for clients: {channel}")
     
-    await conn.execute(
-        f"""
-        UPDATE clients
-        SET {column}=$1,
-            wahelp_requires_connection=false,
-            last_updated = NOW()
-        WHERE id=$2
-        """,
-        user_id,
-        contact.client_id,
-    )
+    if column:
+        await conn.execute(
+            f"""
+            UPDATE clients
+            SET {column}=$1,
+                wahelp_requires_connection=false,
+                last_updated = NOW()
+            WHERE id=$2
+            """,
+            user_id,
+            contact.client_id,
+        )
+    else:
+        await conn.execute(
+            """
+            UPDATE clients
+            SET wahelp_requires_connection=false,
+                last_updated = NOW()
+            WHERE id=$1
+            """,
+            contact.client_id,
+        )
     channel_key = CHANNEL_TO_KEY.get(channel)
     if channel_key:
         await conn.execute(

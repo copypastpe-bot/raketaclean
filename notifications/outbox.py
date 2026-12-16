@@ -610,6 +610,8 @@ def _map_channel_to_key(channel: str | None) -> str | None:
         return "tg"
     if channel == "clients_max":
         return "max"
+    if channel == "clients_max2":
+        return "max2"
     return None
 
 

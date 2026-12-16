@@ -234,6 +234,9 @@ from crm import (
     send_with_rules,
     set_missing_messenger_logger,
 )
+# Флаги каналов (MAX2_CHANNEL_ENABLED и др.) читаются через модуль в момент вызова,
+# не копией: тесты подменяют их в wahelp_dispatcher.
+from crm import wahelp_dispatcher
 from loyalty.burn_warning import due_burns, warning_window
 from loyalty.leadcall import apply_leadcall_bonus, apply_leadcall_stop
 from loyalty.ledger import compute_state, next_burn
@@ -416,12 +419,16 @@ CHANNEL_ALIAS_TO_KIND: dict[str, ChannelKind] = {
     "clients_telegram": "clients_tg",
     "clients_wa": "clients_wa",
     "clients_whatsapp": "clients_wa",
+    "clients_max": "clients_max",
+    "clients_max2": "clients_max2",
     "leads": "leads",
 }
 CHANNEL_UUID_TO_KIND: dict[str, ChannelKind] = {}
 for _env_name, _kind in (
     ("WAHELP_CLIENTS_CHANNEL_UUID", "clients_tg"),
     ("WAHELP_CLIENTS_WA_CHANNEL_UUID", "clients_wa"),
+    ("WAHELP_CLIENTS_MAX_CHANNEL_UUID", "clients_max"),
+    ("WAHELP_CLIENTS_MAX2_CHANNEL_UUID", "clients_max2"),
     ("WAHELP_LEADS_CHANNEL_UUID", "leads"),
 ):
     _uuid = (os.getenv(_env_name) or "").strip().lower()
@@ -6877,6 +6884,8 @@ async def retry_pending_sent_messages() -> None:
             today_start_local = datetime.combine(today_local, time.min, tzinfo=MOSCOW_TZ)
             today_start_utc = today_start_local.astimezone(timezone.utc)
             retry_channels = ["clients_wa", "clients_tg"]
+            if wahelp_dispatcher.MAX2_CHANNEL_ENABLED:
+                retry_channels.append("clients_max2")
             if WAHELP_CLIENTS_MAX_ENABLED:
                 retry_channels.append("clients_max")
             async with pool.acquire() as conn:
@@ -6909,13 +6918,7 @@ async def retry_pending_sent_messages() -> None:
             for row in rows:
                 async with pool.acquire() as conn:
                     # mark current channel as unavailable after long sent
-                    channel_key = None
-                    if row["channel"] == "clients_wa":
-                        channel_key = "wa"
-                    elif row["channel"] == "clients_tg":
-                        channel_key = "tg"
-                    elif row["channel"] == "clients_max":
-                        channel_key = "max"
+                    channel_key = wahelp_dispatcher.CHANNEL_TO_KEY.get(row["channel"])
                     if channel_key:
                         await conn.execute(
                             """
@@ -6958,7 +6961,7 @@ async def retry_pending_sent_messages() -> None:
                     requires_connection=bool(client["wahelp_requires_connection"]),
                 )
                 async with pool.acquire() as conn:
-                    # build ordered empty channels (wa -> tg -> max)
+                    # build ordered empty channels (wa -> tg -> max2 -> max)
                     ch_rows = await conn.fetch(
                         """
                         SELECT channel, status, wahelp_user_id
@@ -6969,6 +6972,10 @@ async def retry_pending_sent_messages() -> None:
                     )
                     status_map = {r["channel"]: (r["status"], r["wahelp_user_id"]) for r in ch_rows}
                     channel_order = [("wa", "clients_wa"), ("tg", "clients_tg")]
+                    if wahelp_dispatcher.MAX2_CHANNEL_ENABLED and is_channel_allowed_for_event(
+                        "clients_max2", row["event_key"]
+                    ):
+                        channel_order.append(("max2", "clients_max2"))
                     if WAHELP_CLIENTS_MAX_ENABLED and is_channel_allowed_for_event("clients_max", row["event_key"]):
                         channel_order.append(("max", "clients_max"))
                     candidate_channels = []
