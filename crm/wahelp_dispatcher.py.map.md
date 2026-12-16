@@ -60,4 +60,4 @@
 | 1122 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
 | 1133 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
 | 1148 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
-| 1226 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |
+| 1228 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |
