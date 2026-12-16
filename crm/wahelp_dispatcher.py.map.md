@@ -1,8 +1,8 @@
 # Карта функций `crm/wahelp_dispatcher.py`
 
 Дата: 2026-12-16
-Файл: `crm/wahelp_dispatcher.py`, строк: 1223
-Объявлений верхнего уровня (`grep -cE "^(async def|def|class) " crm/wahelp_dispatcher.py`): 46.
+Файл: `crm/wahelp_dispatcher.py`, строк: 1265
+Объявлений верхнего уровня (`grep -cE "^(async def|def|class) " crm/wahelp_dispatcher.py`): 47.
 
 Маршрутизация писем клиентам и лидам через Wahelp: выбор канала (WhatsApp → Telegram → новый MAX →
 старый MAX), статусы каналов клиента в `client_channels` (`priority` / `empty` / `unavailable` /
@@ -51,12 +51,13 @@
 | 875 | `_touch_channel_attempt` | Отметить попытку отправки в канале |
 | 891 | `_touch_channel_error` | Отметить ошибку отправки в канале |
 | 909 | `_set_channel_status` | Сменить статус канала клиента (`priority` / `dead` / `unavailable` / `empty`) |
-| 1012 | `_is_channel_dead` | Канал клиента помечен `dead` |
-| 1028 | `_client_channel_user_id` | Адрес клиента в канале из его строки `client_channels` |
-| 1045 | `_get_dead_channels` | Мёртвые каналы контакта (для не-клиентов — пусто) |
-| 1065 | `_mark_channel_dead` | Пометить канал клиента `dead` |
-| 1076 | `_resolve_dead_channel` | Вернуть канал в `empty` после удачной отправки |
-| 1080 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
-| 1091 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
-| 1106 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
-| 1184 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |
+| 1012 | `mark_client_main_channel` | Клиент написал из канала — канал основной (Р-32, задача 3): одной транзакцией строка заводится при отсутствии и становится `priority` из любого статуса (`unavailable_set_at` сброшен, код собеседника — новый или прежний), прочие `priority` клиента — в `empty`; `clients.wahelp_preferred_channel` не трогает |
+| 1054 | `_is_channel_dead` | Канал клиента помечен `dead` |
+| 1070 | `_client_channel_user_id` | Адрес клиента в канале из его строки `client_channels` |
+| 1087 | `_get_dead_channels` | Мёртвые каналы контакта (для не-клиентов — пусто) |
+| 1107 | `_mark_channel_dead` | Пометить канал клиента `dead` |
+| 1118 | `_resolve_dead_channel` | Вернуть канал в `empty` после удачной отправки |
+| 1122 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
+| 1133 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
+| 1148 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
+| 1226 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |

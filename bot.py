@@ -4756,6 +4756,90 @@ def _inbound_shape(data: Mapping[str, Any]) -> str:
                       describe("contact", True), describe("channel", False)))
 
 
+def _inbound_phone_digits(data: Mapping[str, Any]) -> str | None:
+    """Номер собеседника во входящем WAHelp — цифрами, как `clients.phone_digits`.
+
+    Ищется в `user.phone`, `user.uid2`, `user.uid`, затем в `contact.phone`;
+    нормализуется `normalize_phone_for_db`. Нет номера — None.
+    """
+    phone_value = None
+    user_info = data.get("user")
+    if isinstance(user_info, Mapping):
+        for candidate in (user_info.get("phone"), user_info.get("uid2"), user_info.get("uid")):
+            if candidate:
+                phone_value = candidate
+                break
+    if not phone_value:
+        contact_info = data.get("contact")
+        if isinstance(contact_info, Mapping):
+            phone_value = contact_info.get("phone")
+    if not phone_value:
+        return None
+    digits_raw = re.sub(r"[^0-9]", "", phone_value)
+    digits_norm = only_digits(normalize_phone_for_db(phone_value))
+    return digits_norm or digits_raw or None
+
+
+async def _note_client_channel(data: Mapping[str, Any]) -> None:
+    """Мессенджер, из которого клиент написал, — его основной (Р-32).
+
+    Работает при `WAHELP_MAIN_CHANNEL_RULE_ENABLED` и только для включённых
+    клиентских каналов (WhatsApp, Telegram, оба MAX). Клиент — по номеру в
+    `clients.phone_digits`, без номера или не найден по номеру — по коду
+    собеседника (`user.id`) в строке этого канала `client_channels`. Не узнали —
+    ничего. Ошибка пишется в журнал без номера и текста, обработчик идёт дальше.
+    """
+    if not wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED or pool is None:
+        return
+    kind = None
+    try:
+        alias = uuid = None
+        channel_info = data.get("channel")
+        if isinstance(channel_info, Mapping):
+            alias = channel_info.get("alias") or channel_info.get("name")
+            uuid = channel_info.get("uuid") or channel_info.get("id")
+        kind = _resolve_channel_kind(str(alias) if alias else None, "",
+                                     str(uuid) if uuid else None)
+        key = wahelp_dispatcher.CHANNEL_TO_KEY.get(kind)
+        if key is None or not wahelp_dispatcher.is_channel_enabled(kind):
+            return
+        # Код собеседника — только целое число; иное считаем отсутствующим.
+        sender_id = None
+        user_info = data.get("user")
+        raw_id = user_info.get("id") if isinstance(user_info, Mapping) else None
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            sender_id = raw_id
+        elif isinstance(raw_id, str) and re.fullmatch(r"[0-9]+", raw_id.strip()):
+            sender_id = int(raw_id.strip())
+        if sender_id is not None and sender_id <= 0:
+            sender_id = None
+        digits = _inbound_phone_digits(data)
+        async with pool.acquire() as conn:
+            client_id = None
+            if digits:
+                client_id = await conn.fetchval(
+                    "SELECT id FROM clients WHERE phone_digits=$1 LIMIT 1",
+                    digits,
+                )
+            if client_id is None and sender_id is not None:
+                client_id = await conn.fetchval(
+                    """
+                    SELECT client_id FROM client_channels
+                    WHERE channel = $1 AND wahelp_user_id = $2
+                    LIMIT 1
+                    """,
+                    key,
+                    sender_id,
+                )
+            if client_id is None:
+                return
+            await wahelp_dispatcher.mark_client_main_channel(conn, client_id, kind, sender_id)
+    except Exception as exc:  # noqa: BLE001
+        # Только вид ошибки: в её тексте может оказаться номер.
+        logger.warning("WAHelp: основной канал по входящему не записан (канал %s): %s",
+                       kind or "?", type(exc).__name__)
+
+
 async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     if pool is None:
         return False
@@ -4773,6 +4857,9 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
         return False
     # Устройство входящего — без номеров и текста (Р-32, проба второго MAX).
     logger.info("WAHelp входящее: %s", _inbound_shape(data))
+    # Клиент написал — его мессенджер становится основным (Р-32). До проверок
+    # текста: фото без подписи — тоже «клиент написал».
+    await _note_client_channel(data)
     channel_alias = None
     channel_uuid = None
     channel_info = data.get("channel")
@@ -4810,22 +4897,7 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     # непонятый ответ.
     known_branch = is_stop or is_interest or rating_score is not None
 
-    phone_value = None
-    user_info = data.get("user")
-    if isinstance(user_info, Mapping):
-        for candidate in (user_info.get("phone"), user_info.get("uid2"), user_info.get("uid")):
-            if candidate:
-                phone_value = candidate
-                break
-    if not phone_value:
-        contact_info = data.get("contact")
-        if isinstance(contact_info, Mapping):
-            phone_value = contact_info.get("phone")
-    if not phone_value:
-        return False
-    digits_raw = re.sub(r"[^0-9]", "", phone_value)
-    digits_norm = only_digits(normalize_phone_for_db(phone_value))
-    digits = digits_norm or digits_raw
+    digits = _inbound_phone_digits(data)
     if not digits:
         return False
 

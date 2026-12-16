@@ -1009,6 +1009,48 @@ async def _set_channel_status(
         )
 
 
+async def mark_client_main_channel(
+    conn: asyncpg.Connection,
+    client_id: int,
+    channel: ChannelKind,
+    wahelp_user_id: int | None,
+) -> None:
+    """Клиент написал из этого мессенджера — он основной (Р-32).
+
+    Одной транзакцией: строка канала заводится, если её нет, и становится
+    `priority` из любого статуса, в том числе `dead` и `unavailable`; код
+    собеседника — новый, а если не пришёл, прежний. Прочие основные клиента —
+    в `empty`. `clients.wahelp_preferred_channel` не трогается.
+    """
+    key = CHANNEL_TO_KEY[channel]
+    async with conn.transaction():
+        await conn.execute(
+            """
+            INSERT INTO client_channels (client_id, phone, channel, wahelp_user_id, status, priority_set_at)
+            VALUES ($1, (SELECT phone FROM clients WHERE id = $1), $2, $3, 'priority', NOW())
+            ON CONFLICT (client_id, channel) DO UPDATE
+            SET status = 'priority',
+                priority_set_at = NOW(),
+                unavailable_set_at = NULL,
+                wahelp_user_id = COALESCE(EXCLUDED.wahelp_user_id, client_channels.wahelp_user_id),
+                updated_at = NOW()
+            """,
+            client_id,
+            key,
+            wahelp_user_id,
+        )
+        await conn.execute(
+            """
+            UPDATE client_channels
+            SET status = 'empty',
+                updated_at = NOW()
+            WHERE client_id = $1 AND channel <> $2 AND status = 'priority'
+            """,
+            client_id,
+            key,
+        )
+
+
 async def _is_channel_dead(conn: asyncpg.Connection, client_id: int, channel: ChannelKind) -> bool:
     key = CHANNEL_TO_KEY.get(channel)
     if not key:
