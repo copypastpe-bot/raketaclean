@@ -4700,6 +4700,62 @@ async def _confirmation_call_owner(pending: Mapping[str, Any], *, answer: str,
 WAHELP_CLIENT_DESTINATIONS = frozenset({"from_client", "from"})
 
 
+def _inbound_shape(data: Mapping[str, Any]) -> str:
+    """Устройство входящего для журнала: вид канала, имена ключей и только вид
+    значений `user`/`contact`. Ни цифр номера, ни текста, ни имён (Р-32): по этой
+    строке на пробе видно, передал ли MAX номер и где лежит код собеседника."""
+
+    def value_shape(value: Any) -> str:
+        if value is None or (isinstance(value, (str, Mapping, list, tuple)) and not value):
+            return "пусто"
+        if isinstance(value, bool):
+            return "флаг"
+        if isinstance(value, (int, float)):
+            return f"число из {len(re.sub(r'[^0-9]', '', str(value)))} цифр"
+        if isinstance(value, str):
+            digits = len(re.sub(r"[^0-9]", "", value))
+            if not value.strip():
+                return "пусто"
+            if not digits:
+                return "текст"
+            if re.fullmatch(r"[0-9+()\-\s]+", value):
+                return f"есть номер ({digits} цифр)"
+            return f"текст ({digits} цифр)"
+        if isinstance(value, Mapping):
+            return "объект"
+        if isinstance(value, (list, tuple)):
+            return f"список из {len(value)}"
+        return type(value).__name__
+
+    def describe(key: str, with_shapes: bool) -> str:
+        if key not in data:
+            return f"{key}: нет"
+        value = data[key]
+        if not isinstance(value, Mapping):
+            return f"{key}: {value_shape(value)}"
+        return f"{key}: " + ", ".join(
+            f"{k}={value_shape(value[k])}" if with_shapes else str(k)
+            for k in sorted(value, key=str)
+        )
+
+    alias = uuid = None
+    channel = data.get("channel")
+    if isinstance(channel, Mapping):
+        alias = channel.get("alias") or channel.get("name")
+        uuid = channel.get("uuid") or channel.get("id")
+    kind = _resolve_channel_kind(str(alias) if alias else None, "",
+                                 str(uuid) if uuid else None)
+    if kind:
+        channel_part = f"канал {kind}"
+    elif uuid:
+        channel_part = f"канал неизвестный, uuid …{str(uuid).strip()[-4:]}"
+    else:
+        channel_part = "канал неизвестный, uuid нет"
+    data_keys = "data: " + ", ".join(sorted(str(k) for k in data))
+    return "; ".join((channel_part, data_keys, describe("user", True),
+                      describe("contact", True), describe("channel", False)))
+
+
 async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     if pool is None:
         return False
@@ -4715,6 +4771,8 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
             logger.info("WAHelp: метка %s (%s) — не клиент, пропускаю",
                         destination[:40], str(payload.get("event") or "")[:40])
         return False
+    # Устройство входящего — без номеров и текста (Р-32, проба второго MAX).
+    logger.info("WAHelp входящее: %s", _inbound_shape(data))
     channel_alias = None
     channel_uuid = None
     channel_info = data.get("channel")
