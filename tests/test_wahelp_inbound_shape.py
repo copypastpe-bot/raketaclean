@@ -47,8 +47,29 @@ class InboundShapeTests(unittest.TestCase):
 
         for secret in ("916", "1112233", "Да, жду"):
             self.assertNotIn(secret, shape)
-        for visible in ("phone", "id", "1234"):
-            self.assertIn(visible, shape)
+        self.assertNotIn("4242", shape)
+        self.assertIn("id=число из 4 цифр", shape)
+        self.assertIn("phone=есть номер (11 цифр)", shape)
+        self.assertIn("1234", shape)
+
+    def test_shape_known_channel(self):
+        data = {"destination": "from_client",
+                "channel": {"uuid": "abc-9876"}}
+
+        with mock.patch.dict(bot.CHANNEL_UUID_TO_KIND, {"abc-9876": "clients_max2"}):
+            shape = bot._inbound_shape(data)
+
+        self.assertIn("clients_max2", shape)
+        self.assertNotIn("9876", shape)
+
+    def test_shape_sanitizes_and_limits_names(self):
+        data = {"a\nb": 1, "k" * 200: 2}
+        shape = bot._inbound_shape(data)
+        self.assertNotIn("\n", shape)
+        self.assertNotIn("k" * 33, shape)
+
+        many = {f"key{i:02d}": 1 for i in range(25)}
+        self.assertIn("…+5", bot._inbound_shape(many))
 
     def test_shape_no_user(self):
         data = {"destination": "from_client", "message": "Да"}

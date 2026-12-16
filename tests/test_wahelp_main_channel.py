@@ -279,6 +279,14 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(statuses["tg"], "priority")
         self.assertEqual(statuses["max2"], "empty")
 
+    async def test_phone_as_number(self):
+        # Номер пришёл числом, а не строкой — не падаем, клиента находим.
+        client_id = await self._client()
+
+        await bot.handle_wahelp_inbound(_payload(UUID_MAX2, phone=79161112233))
+
+        self.assertEqual((await self._statuses(client_id))["max2"], "priority")
+
     # --- строки не меняются ---
 
     async def test_unknown_sender_untouched(self):

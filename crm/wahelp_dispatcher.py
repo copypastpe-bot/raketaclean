@@ -1205,14 +1205,16 @@ async def _persist_user_id(
     if channel_key:
         await conn.execute(
             """
-            UPDATE client_channels
-            SET wahelp_user_id = $1,
+            INSERT INTO client_channels (client_id, phone, channel, wahelp_user_id, status)
+            VALUES ($1, $2, $3, $4, 'empty')
+            ON CONFLICT (client_id, channel) DO UPDATE
+            SET wahelp_user_id = EXCLUDED.wahelp_user_id,
                 updated_at = NOW()
-            WHERE client_id = $2 AND channel = $3
             """,
-            user_id,
             contact.client_id,
+            contact.phone,
             channel_key,
+            user_id,
         )
     if channel == WHATSAPP_CHANNEL:
         contact.wa_user_id = user_id

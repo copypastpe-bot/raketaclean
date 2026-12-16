@@ -4705,6 +4705,12 @@ def _inbound_shape(data: Mapping[str, Any]) -> str:
     значений `user`/`contact`. Ни цифр номера, ни текста, ни имён (Р-32): по этой
     строке на пробе видно, передал ли MAX номер и где лежит код собеседника."""
 
+    def names(keys: Any) -> str:
+        # Имена полей приходят снаружи: чистим символы, режем длину и количество.
+        cleaned = [re.sub(r"[^\w.\-]", "?", str(k))[:32] for k in sorted(keys, key=str)]
+        extra = len(cleaned) - 20
+        return ", ".join(cleaned[:20]) + (f", …+{extra}" if extra > 0 else "")
+
     def value_shape(value: Any) -> str:
         if value is None or (isinstance(value, (str, Mapping, list, tuple)) and not value):
             return "пусто"
@@ -4733,10 +4739,12 @@ def _inbound_shape(data: Mapping[str, Any]) -> str:
         value = data[key]
         if not isinstance(value, Mapping):
             return f"{key}: {value_shape(value)}"
-        return f"{key}: " + ", ".join(
-            f"{k}={value_shape(value[k])}" if with_shapes else str(k)
-            for k in sorted(value, key=str)
-        )
+        if with_shapes:
+            pairs = [(k, value_shape(value[k])) for k in sorted(value, key=str)]
+            cleaned = [names([k]) + "=" + v for k, v in pairs]
+            extra = len(cleaned) - 20
+            return f"{key}: " + ", ".join(cleaned[:20]) + (f", …+{extra}" if extra > 0 else "")
+        return f"{key}: " + names(value)
 
     alias = uuid = None
     channel = data.get("channel")
@@ -4751,7 +4759,7 @@ def _inbound_shape(data: Mapping[str, Any]) -> str:
         channel_part = f"канал неизвестный, uuid …{str(uuid).strip()[-4:]}"
     else:
         channel_part = "канал неизвестный, uuid нет"
-    data_keys = "data: " + ", ".join(sorted(str(k) for k in data))
+    data_keys = "data: " + names(data)
     return "; ".join((channel_part, data_keys, describe("user", True),
                       describe("contact", True), describe("channel", False)))
 
@@ -4773,7 +4781,11 @@ def _inbound_phone_digits(data: Mapping[str, Any]) -> str | None:
         contact_info = data.get("contact")
         if isinstance(contact_info, Mapping):
             phone_value = contact_info.get("phone")
-    if not phone_value:
+    if isinstance(phone_value, bool):
+        return None
+    if isinstance(phone_value, int):
+        phone_value = str(phone_value)
+    if not phone_value or not isinstance(phone_value, str):
         return None
     digits_raw = re.sub(r"[^0-9]", "", phone_value)
     digits_norm = only_digits(normalize_phone_for_db(phone_value))

@@ -247,6 +247,18 @@ class Max2ChannelRealDbTests(unittest.IsolatedAsyncioTestCase):
             (11, 22, 33),
         )
 
+    async def test_persist_user_id_max2_creates_row(self):
+        async with self.pool.acquire() as conn:
+            client_id = await self._client(conn)
+            await wd._persist_user_id(conn, self._contact(client_id), "clients_max2", 777)
+            row = await conn.fetchrow(
+                "SELECT wahelp_user_id, status FROM client_channels "
+                "WHERE client_id = $1 AND channel = 'max2'",
+                client_id,
+            )
+        self.assertIsNotNone(row)
+        self.assertEqual((row["wahelp_user_id"], row["status"]), (777, "empty"))
+
     async def test_send_via_channel_max2_uses_stored_id(self):
         send = mock.AsyncMock(return_value={"success": True})
         ensure = mock.AsyncMock(return_value=999)
