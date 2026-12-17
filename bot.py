@@ -434,6 +434,19 @@ for _env_name, _kind in (
     _uuid = (os.getenv(_env_name) or "").strip().lower()
     if _uuid:
         CHANNEL_UUID_TO_KIND[_uuid] = _kind
+# Номер канала Wahelp → вид (Р-36). Во входящих Wahelp присылает номер канала
+# (`channel_id`), а не его uuid. «Лидов» здесь нет: их WhatsApp — тот же канал,
+# что у клиентов, и по номеру он клиентский.
+CHANNEL_NUMBER_TO_KIND: dict[str, ChannelKind] = {}
+for _env_name, _kind in (
+    ("WAHELP_CLIENTS_CHANNEL_NUMBER", "clients_tg"),
+    ("WAHELP_CLIENTS_WA_CHANNEL_NUMBER", "clients_wa"),
+    ("WAHELP_CLIENTS_MAX_CHANNEL_NUMBER", "clients_max"),
+    ("WAHELP_CLIENTS_MAX2_CHANNEL_NUMBER", "clients_max2"),
+):
+    _number = (os.getenv(_env_name) or "").strip()
+    if _number:
+        CHANNEL_NUMBER_TO_KIND[_number] = _kind
 MARKETING_LOG_CHAT_ID = int(os.getenv("MARKETING_LOG_CHAT_ID", "-1005025733003"))
 MAX_ORDER_MASTERS = 5
 BDAY_TEMPLATE_KEYS = (
@@ -4700,6 +4713,37 @@ async def _confirmation_call_owner(pending: Mapping[str, Any], *, answer: str,
 WAHELP_CLIENT_DESTINATIONS = frozenset({"from_client", "from"})
 
 
+def _inbound_channel_number(data: Mapping[str, Any]) -> str | None:
+    """Номер канала Wahelp во входящем: `channel_id`, иначе `user.channel_id`.
+
+    Только цифры (до 12), иначе None (Р-36)."""
+    user_info = data.get("user")
+    candidates = (data.get("channel_id"),
+                  user_info.get("channel_id") if isinstance(user_info, Mapping) else None)
+    for raw in candidates:
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            continue
+        text = str(raw).strip()
+        if re.fullmatch(r"[0-9]{1,12}", text):
+            return text
+    return None
+
+
+def _inbound_channel_kind(data: Mapping[str, Any]) -> str:
+    """Вид канала входящего: по номеру канала (`CHANNEL_NUMBER_TO_KIND`, Р-36),
+    иначе по uuid или имени из `data.channel`. Не узнали — пустая строка."""
+    number = _inbound_channel_number(data)
+    if number and number in CHANNEL_NUMBER_TO_KIND:
+        return CHANNEL_NUMBER_TO_KIND[number]
+    alias = uuid = None
+    channel_info = data.get("channel")
+    if isinstance(channel_info, Mapping):
+        alias = channel_info.get("alias") or channel_info.get("name")
+        uuid = channel_info.get("uuid") or channel_info.get("id")
+    return _resolve_channel_kind(str(alias) if alias else None, "",
+                                 str(uuid) if uuid else None)
+
+
 def _inbound_shape(data: Mapping[str, Any]) -> str:
     """Устройство входящего для журнала: вид канала, имена ключей и только вид
     значений `user`/`contact`. Ни цифр номера, ни текста, ни имён (Р-32): по этой
@@ -4746,34 +4790,37 @@ def _inbound_shape(data: Mapping[str, Any]) -> str:
             return f"{key}: " + ", ".join(cleaned[:20]) + (f", …+{extra}" if extra > 0 else "")
         return f"{key}: " + names(value)
 
-    alias = uuid = None
+    uuid = None
     channel = data.get("channel")
     if isinstance(channel, Mapping):
-        alias = channel.get("alias") or channel.get("name")
         uuid = channel.get("uuid") or channel.get("id")
-    kind = _resolve_channel_kind(str(alias) if alias else None, "",
-                                 str(uuid) if uuid else None)
+    kind = _inbound_channel_kind(data)
+    number = _inbound_channel_number(data)
+    number_part = f"номер {number}" if number else "номер нет"
     if kind:
-        channel_part = f"канал {kind}"
+        channel_part = f"канал {kind} ({number_part})"
     elif uuid:
-        channel_part = f"канал неизвестный, uuid …{str(uuid).strip()[-4:]}"
+        channel_part = f"канал неизвестный, {number_part}, uuid …{str(uuid).strip()[-4:]}"
     else:
-        channel_part = "канал неизвестный, uuid нет"
+        channel_part = f"канал неизвестный, {number_part}, uuid нет"
     data_keys = "data: " + names(data)
     return "; ".join((channel_part, data_keys, describe("user", True),
                       describe("contact", True), describe("channel", False)))
 
 
-def _inbound_phone_digits(data: Mapping[str, Any]) -> str | None:
+def _inbound_phone_digits(data: Mapping[str, Any], *, use_uid: bool = True) -> str | None:
     """Номер собеседника во входящем WAHelp — цифрами, как `clients.phone_digits`.
 
     Ищется в `user.phone`, `user.uid2`, `user.uid`, затем в `contact.phone`;
-    нормализуется `normalize_phone_for_db`. Нет номера — None.
+    нормализуется `normalize_phone_for_db`. Нет номера — None. `use_uid=False` —
+    без `uid2` и `uid` (правило основного канала, Р-36: в `uid` бывает код
+    Telegram, а не номер); «да», оценки и «стоп» ищут, как раньше.
     """
     phone_value = None
     user_info = data.get("user")
     if isinstance(user_info, Mapping):
-        for candidate in (user_info.get("phone"), user_info.get("uid2"), user_info.get("uid")):
+        fields = ("phone", "uid2", "uid") if use_uid else ("phone",)
+        for candidate in (user_info.get(field) for field in fields):
             if candidate:
                 phone_value = candidate
                 break
@@ -4795,25 +4842,25 @@ def _inbound_phone_digits(data: Mapping[str, Any]) -> str | None:
 async def _note_client_channel(data: Mapping[str, Any]) -> None:
     """Мессенджер, из которого клиент написал, — его основной (Р-32).
 
-    Работает при `WAHELP_MAIN_CHANNEL_RULE_ENABLED` и только для включённых
-    клиентских каналов (WhatsApp, Telegram, оба MAX). Клиент — по номеру в
-    `clients.phone_digits`, без номера или не найден по номеру — по коду
-    собеседника (`user.id`) в строке этого канала `client_channels`. Не узнали —
-    ничего. Ошибка пишется в журнал без номера и текста, обработчик идёт дальше.
+    Канал — по номеру канала Wahelp (`_inbound_channel_kind`, Р-36). Сверка
+    (Р-36): на каждое входящее из клиентского канала — строка журнала без
+    номеров: найден ли клиент по телефону и совпал ли код собеседника с
+    запомненным в строке этого канала; пишется и при выключенном правиле.
+
+    Правило работает при `WAHELP_MAIN_CHANNEL_RULE_ENABLED` и только для
+    включённых клиентских каналов (WhatsApp, Telegram, оба MAX). Клиент — по
+    номеру в `clients.phone_digits` (без `uid`, Р-36), без номера или не найден
+    по номеру — по коду собеседника (`user.id`) в строке этого канала
+    `client_channels`. Не узнали — ничего. Ошибка пишется в журнал без номера
+    и текста, обработчик идёт дальше.
     """
-    if not wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED or pool is None:
+    if pool is None:
         return
     kind = None
     try:
-        alias = uuid = None
-        channel_info = data.get("channel")
-        if isinstance(channel_info, Mapping):
-            alias = channel_info.get("alias") or channel_info.get("name")
-            uuid = channel_info.get("uuid") or channel_info.get("id")
-        kind = _resolve_channel_kind(str(alias) if alias else None, "",
-                                     str(uuid) if uuid else None)
+        kind = _inbound_channel_kind(data)
         key = wahelp_dispatcher.CHANNEL_TO_KEY.get(kind)
-        if key is None or not wahelp_dispatcher.is_channel_enabled(kind):
+        if key is None:
             return
         # Код собеседника — только целое число; иное считаем отсутствующим.
         sender_id = None
@@ -4825,7 +4872,7 @@ async def _note_client_channel(data: Mapping[str, Any]) -> None:
             sender_id = int(raw_id.strip())
         if sender_id is not None and sender_id <= 0:
             sender_id = None
-        digits = _inbound_phone_digits(data)
+        digits = _inbound_phone_digits(data, use_uid=False)
         async with pool.acquire() as conn:
             client_id = None
             if digits:
@@ -4833,6 +4880,28 @@ async def _note_client_channel(data: Mapping[str, Any]) -> None:
                     "SELECT id FROM clients WHERE phone_digits=$1 LIMIT 1",
                     digits,
                 )
+            # Сверка кода (Р-36): тот ли код собеседника во входящем, по
+            # которому бот пишет клиенту. Только слова — ни номеров, ни кодов.
+            if client_id is None:
+                found, code = ("не найден" if digits else "телефона нет"), "—"
+            else:
+                found = "найден"
+                stored_id = await conn.fetchval(
+                    "SELECT wahelp_user_id FROM client_channels WHERE client_id = $1 AND channel = $2",
+                    client_id,
+                    key,
+                )
+                if sender_id is None:
+                    code = "во входящем нет"
+                elif stored_id is None:
+                    code = "запомненного нет"
+                else:
+                    code = "совпал" if int(stored_id) == sender_id else "другой"
+            logger.info("WAHelp сверка кода: канал %s; клиент по телефону: %s; код: %s",
+                        kind, found, code)
+            if (not wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED
+                    or not wahelp_dispatcher.is_channel_enabled(kind)):
+                return
             if client_id is None and sender_id is not None:
                 client_id = await conn.fetchval(
                     """

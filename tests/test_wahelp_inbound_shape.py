@@ -62,6 +62,21 @@ class InboundShapeTests(unittest.TestCase):
         self.assertIn("clients_max2", shape)
         self.assertNotIn("9876", shape)
 
+    def test_shape_channel_number(self):
+        # Р-36: Wahelp присылает номер канала, а не uuid — по нему и узнаём.
+        data = {"destination": "from_client", "channel_id": 135958,
+                "user": {"channel_id": 135958, "phone": CLIENT_PHONE}}
+
+        with mock.patch.dict(bot.CHANNEL_NUMBER_TO_KIND, {"135958": "clients_max2"}):
+            shape = bot._inbound_shape(data)
+        self.assertTrue(shape.startswith("канал clients_max2 (номер 135958)"), shape)
+
+        unknown = bot._inbound_shape({"channel_id": 77777})
+        self.assertTrue(unknown.startswith("канал неизвестный, номер 77777, uuid нет"), unknown)
+
+        junk = bot._inbound_shape({"channel_id": "77777; DROP"})
+        self.assertTrue(junk.startswith("канал неизвестный, номер нет, uuid нет"), junk)
+
     def test_shape_sanitizes_and_limits_names(self):
         data = {"a\nb": 1, "k" * 200: 2}
         shape = bot._inbound_shape(data)

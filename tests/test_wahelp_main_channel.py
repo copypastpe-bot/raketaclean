@@ -79,6 +79,19 @@ UUID_MAP = {
     UUID_LEADS: "leads",
 }
 
+# Р-36: настоящие входящие несут номер канала (`channel_id`), а не uuid.
+NUMBER_WA = 15016
+NUMBER_TG = 41245
+NUMBER_MAX = 90006
+NUMBER_MAX2 = 135958
+NUMBER_MAP = {
+    str(NUMBER_WA): "clients_wa",
+    str(NUMBER_TG): "clients_tg",
+    str(NUMBER_MAX): "clients_max",
+    str(NUMBER_MAX2): "clients_max2",
+}
+CHECK_MARK = "WAHelp сверка кода"
+
 _NO_CHANNEL = object()
 
 
@@ -96,6 +109,23 @@ def _payload(uuid=UUID_MAX2, *, text="Здравствуйте", phone=CLIENT_PH
     data = {"destination": destination, "message": text, "user": user}
     if uuid is not _NO_CHANNEL:
         data["channel"] = {"uuid": uuid}
+    return {"data": data}
+
+
+def _real_payload(number=NUMBER_MAX2, *, text="Здравствуйте", phone=CLIENT_PHONE, user_id=None,
+                  uid=None, number_in_user_only=False) -> dict:
+    """Входящее, как его шлёт Wahelp (журнал 17.12): номер канала в `channel_id`
+    и `user.channel_id`, объекта `channel` нет."""
+    user = {"channel_id": number}
+    if phone is not None:
+        user["phone"] = phone
+    if user_id is not None:
+        user["id"] = user_id
+    if uid is not None:
+        user["uid"] = uid
+    data = {"destination": "from_client", "message": text, "user": user}
+    if not number_in_user_only:
+        data["channel_id"] = number
     return {"data": data}
 
 
@@ -126,6 +156,7 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(bot, "pool", self.pool),
             mock.patch.object(bot, "CLIENT_MESSAGING_ENABLED", False),
             mock.patch.object(bot, "CHANNEL_UUID_TO_KIND", dict(UUID_MAP)),
+            mock.patch.object(bot, "CHANNEL_NUMBER_TO_KIND", dict(NUMBER_MAP)),
             mock.patch.object(bot, "_try_enqueue_notification", self.enqueue),
             mock.patch.object(bot, "bot", self.tg),
             mock.patch.object(bot, "ADMIN_TG_IDS", {111}),
@@ -380,6 +411,114 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
         await bot.handle_wahelp_inbound(_payload(UUID_MAX2, user_id=4242, destination="from_amocrm"))
 
         self.assertEqual(await self._snapshot(), before)
+
+    # --- канал по номеру канала Wahelp (Р-36) ---
+
+    async def _check_lines(self, payload: dict) -> list[str]:
+        with self.assertLogs(bot.logger, level="INFO") as logs:
+            await bot.handle_wahelp_inbound(payload)
+        return [line for line in logs.output if CHECK_MARK in line]
+
+    async def test_channel_number_makes_main(self):
+        client_id = await self._client()
+
+        await bot.handle_wahelp_inbound(_real_payload(NUMBER_MAX2, user_id=4242))
+
+        rows = await self._rows(client_id)
+        self.assertEqual(rows["max2"]["status"], "priority")
+        self.assertEqual(rows["max2"]["wahelp_user_id"], 4242)
+        self.assertEqual(rows["wa"]["status"], "empty")
+
+    async def test_channel_number_from_user_only(self):
+        client_id = await self._client()
+
+        await bot.handle_wahelp_inbound(_real_payload(str(NUMBER_TG), number_in_user_only=True))
+
+        self.assertEqual((await self._statuses(client_id))["tg"], "priority")
+
+    async def test_whatsapp_number_is_client_not_leads(self):
+        # У «лидов» и клиентов один WhatsApp: по uuid он «лиды», по номеру — клиентский.
+        client_id = await self._client(channels=(
+            ("wa", "empty", 11), ("tg", "priority", None), ("max", "empty", None),
+        ))
+        payload = _real_payload(NUMBER_WA)
+        payload["data"]["channel"] = {"uuid": UUID_LEADS}
+
+        await bot.handle_wahelp_inbound(payload)
+
+        statuses = await self._statuses(client_id)
+        self.assertEqual(statuses["wa"], "priority")
+        self.assertEqual(statuses["tg"], "empty")
+
+    async def test_unknown_number_untouched(self):
+        await self._client()
+        before = await self._snapshot()
+
+        await bot.handle_wahelp_inbound(_real_payload(99999, user_id=4242))
+        await bot.handle_wahelp_inbound(_real_payload("15016abc", user_id=4242))
+
+        self.assertEqual(await self._snapshot(), before)
+
+    async def test_rule_ignores_uid(self):
+        # Р-36: правило ищет клиента без `uid`; «да», оценки и «стоп» — как раньше.
+        await self._client(channels=(("wa", "priority", 11), ("max2", "empty", None)))
+        before = await self._snapshot()
+        payload = _real_payload(NUMBER_MAX2, phone=None, uid=CLIENT_PHONE)
+
+        await bot.handle_wahelp_inbound(payload)
+
+        self.assertEqual(await self._snapshot(), before)
+        data = payload["data"]
+        self.assertEqual(bot._inbound_phone_digits(data), CLIENT_DIGITS)
+        self.assertIsNone(bot._inbound_phone_digits(data, use_uid=False))
+
+    # --- сверка кода собеседника в журнале (Р-36) ---
+
+    async def test_code_check_with_rule_off(self):
+        await self._client(channels=(("wa", "priority", 11), ("tg", "empty", None)))
+        before = await self._snapshot()
+
+        with mock.patch.object(wd, "MAIN_CHANNEL_RULE_ENABLED", False):
+            same = await self._check_lines(_real_payload(NUMBER_WA, user_id=11))
+            other = await self._check_lines(_real_payload(NUMBER_WA, user_id=12))
+            none_stored = await self._check_lines(_real_payload(NUMBER_TG, user_id=5))
+            no_code = await self._check_lines(_real_payload(NUMBER_WA))
+            stranger = await self._check_lines(
+                _real_payload(NUMBER_WA, phone="+7 999 000-00-00", user_id=11))
+            no_phone = await self._check_lines(_real_payload(NUMBER_WA, phone=None, user_id=11))
+
+        self.assertEqual(len(same), 1, same)
+        self.assertIn("канал clients_wa; клиент по телефону: найден; код: совпал", same[0])
+        self.assertIn("код: другой", other[0])
+        self.assertIn("канал clients_tg; клиент по телефону: найден; код: запомненного нет",
+                      none_stored[0])
+        self.assertIn("код: во входящем нет", no_code[0])
+        self.assertIn("клиент по телефону: не найден; код: —", stranger[0])
+        self.assertIn("клиент по телефону: телефона нет; код: —", no_phone[0])
+        # Правило выключено — строки не меняются; в журнале ни номера, ни кода.
+        self.assertEqual(await self._snapshot(), before)
+        journal = "\n".join(same + other + none_stored + no_code + stranger + no_phone)
+        for secret in ("1112233", "0000000", "=11", " 11;", " 12"):
+            self.assertNotIn(secret, journal)
+
+    async def test_code_check_for_disabled_max2(self):
+        # Новый MAX выключен — сверка в журнале есть, строки не меняются.
+        client_id = await self._client()
+
+        with mock.patch.object(wd, "MAX2_CHANNEL_ENABLED", False):
+            lines = await self._check_lines(_real_payload(NUMBER_MAX2, user_id=4242))
+
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("канал clients_max2; клиент по телефону: найден; код: запомненного нет",
+                      lines[0])
+        self.assertNotIn("max2", await self._rows(client_id))
+
+    async def test_no_code_check_for_unknown_channel(self):
+        await self._client()
+
+        lines = await self._check_lines(_real_payload(99999, user_id=4242))
+
+        self.assertEqual(lines, [])
 
     # --- ответ бота и устойчивость ---
 
