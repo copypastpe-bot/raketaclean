@@ -15,7 +15,7 @@ CREATE TEMP TABLE blk AS
   UNION ALL SELECT pg_temp.p10(x) FROM public.leads l, LATERAL (VALUES (l.phone), (l.name)) v(x) WHERE coalesce(l.promo_stop, false)
   UNION ALL SELECT pg_temp.p10(c.phone) FROM public.clients c WHERE coalesce(c.promo_opt_out, false)
   UNION ALL SELECT pg_temp.p10(s.phone) FROM public.staff s
-  UNION ALL SELECT pg_temp.p10(coalesce(o.phone_digits, o.phone)) FROM public.orders o WHERE o.created_at >= '2026-01-01'
+  UNION ALL SELECT pg_temp.p10(x) FROM public.orders o, LATERAL (VALUES (o.phone), (o.phone_digits)) v(x) WHERE o.created_at >= '2026-01-01'
   UNION ALL SELECT pg_temp.p10(c.phone) FROM public.cleaning_orders co JOIN public.clients c ON c.id = co.client_id
             WHERE co.deleted_at IS NULL AND co.happened_at >= '2026-01-01';
 CREATE TEMP TABLE fin AS SELECT DISTINCT ON (phone10) c.* FROM cand c

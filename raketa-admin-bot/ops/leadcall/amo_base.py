@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Отбор для автообзвона: клиенты amoCRM с выполненной сделкой за год (Р-28, Р-30, Р-37).
+"""Отбор для автообзвона: клиенты amoCRM с выполненной сделкой за год (Р-28, Р-30, Р-37, Р-38).
 
-«Воронка для реализации», этап 142, сделка закрыта в указанном году; убраны «заказ ведёт владелец»
-и заказывавшие в 2026 (сделка той же воронки с 01.01.2026, не 143). Один клиент — одна строка с самым
+«Воронка для реализации», этап 142, сделка закрыта в указанном году; убраны заказывавшие в 2026
+(сделка той же воронки с 01.01.2026, не 143). Галочка «заказ ведёт владелец» не отсеивает (Р-38). Один клиент — одна строка с самым
 крупным чеком года. Только чтение amoCRM ключом рабочего бота (токен — /opt/telegram-bot/.env,
-адрес — switches.env). Пишет /home/admin/leadcall-clients/candidates-<год>.tsv
+адрес — switches.env; перенаправление на другой адрес — остановка, Р-38). Пишет /home/admin/leadcall-clients/candidates-<год>.tsv
 (phone10, contact_id, closed, price). Печатает только числа: телефоны и ключ наружу не идут.
 
 Запуск с машины владельца (скрипт идёт на сервер через stdin, под admin):
@@ -23,7 +23,6 @@ from datetime import datetime, timezone, timedelta
 
 PIPELINE = 4482787          # «Воронка для реализации»
 WON, LOST = 142, 143
-FIELD_OWNER_HANDLES = 1461165
 MSK = timezone(timedelta(hours=3))
 YEAR = int(sys.argv[1])
 FROM = int(datetime(YEAR, 1, 1, tzinfo=MSK).timestamp())
@@ -52,12 +51,21 @@ if not BASE or not TOKEN:
     sys.exit("нет AMOCRM_API_BASE или AMOCRM_API_TOKEN")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib несёт заголовок с ключом и на чужой адрес — по перенаправлению не идём (Р-38).
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SystemExit(f"amoCRM перенаправила запрос на другой адрес ({code}) — остановлено, ключ туда не ушёл")
+
+
+OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def get(path, params):
     url = BASE + path + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + TOKEN, "Accept": "application/json"})
     for attempt in range(5):
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with OPENER.open(req, timeout=30) as r:
                 time.sleep(0.2)
                 if r.status == 204:
                     return {}
@@ -88,13 +96,6 @@ def main_contact(lead):
         if c.get("is_main"):
             return c["id"]
     return cs[0]["id"] if cs else None
-
-
-def owner_handles(lead):
-    for f in lead.get("custom_fields_values") or []:
-        if f.get("field_id") == FIELD_OWNER_HANDLES:
-            return any(v.get("value") in (True, 1, "1", "true") for v in f.get("values") or [])
-    return False
 
 
 def p10(raw):
@@ -131,8 +132,6 @@ months = Counter(datetime.fromtimestamp(l["closed_at"], MSK).strftime("%m") for 
 print("по месяцам закрытия:", " ".join(f"{m}:{n}" for m, n in sorted(months.items())))
 print("сумма заполнена:", sum(1 for l in won if (l.get("price") or 0) > 0),
       "| от 5000:", sum(1 for l in won if (l.get("price") or 0) >= 5000))
-owner = {main_contact(l) for l in won if owner_handles(l)}
-print("с галочкой «заказ ведёт владелец»:", sum(1 for l in won if owner_handles(l)))
 no_contact = sum(1 for l in won if main_contact(l) is None)
 print("без контакта:", no_contact)
 
@@ -140,7 +139,7 @@ print("без контакта:", no_contact)
 best = {}
 for l in won:
     cid = main_contact(l)
-    if cid is None or cid in owner:
+    if cid is None:
         continue
     key = ((l.get("price") or 0), l["closed_at"])
     if cid not in best or key > ((best[cid].get("price") or 0), best[cid]["closed_at"]):
