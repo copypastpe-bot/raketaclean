@@ -8290,6 +8290,7 @@ async def _dispatch_cleaning_order_report(
         profit=Decimal(str(payload.get("profit", "0"))),
         balance_after=Decimal(str(payload.get("balance_after", "0"))),
         olya_balance=None if payload.get("olya_balance") is None else Decimal(str(payload["olya_balance"])),
+        birthday_display=payload.get("birthday_display"),
     )
     await send_cleaning_money_flow(bot, text)
 

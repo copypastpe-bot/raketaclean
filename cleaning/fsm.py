@@ -20,6 +20,8 @@ class CleaningOrderFSM(StatesGroup):
     # Только у админа: «Оля / Дима» — куда деньги и расходы и чья уборка
     # (ТЗ docs/plans/2026-10-30-admin-cleaning-order.md, задача 2).
     cash_holder = State()
+    # ДР клиента, если в базе его нет — как шаг maybe_bday у химчистки (bot.py OrderFSM).
+    maybe_bday = State()
     confirm = State()
 
 

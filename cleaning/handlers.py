@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -452,6 +453,7 @@ async def got_phone(msg: Message, state: FSMContext, **data) -> None:
         payload["client_name"] = client["full_name"] or ""
         payload["client_phone"] = client["phone"] or phone_norm
         payload["bonus_balance"] = int(client["bonus_balance"] or 0)
+        payload["client_has_birthday"] = client["birthday"] is not None
         await state.update_data(**payload)
         await state.set_state(CleaningOrderFSM.comment)
         await msg.answer(
@@ -464,6 +466,7 @@ async def got_phone(msg: Message, state: FSMContext, **data) -> None:
         payload["client_id"] = None
         payload["client_phone"] = phone_norm
         payload["bonus_balance"] = 0
+        payload["client_has_birthday"] = False
         await state.update_data(**payload)
         await state.set_state(CleaningOrderFSM.name)
         await msg.answer("Клиент не найден. Введите имя клиента:", reply_markup=cancel_kb)
@@ -636,7 +639,7 @@ async def got_expense_category(msg: Message, state: FSMContext) -> None:
             await state.set_state(CleaningOrderFSM.cash_holder)
             await msg.answer(ORDER_CASH_HOLDER_QUESTION, reply_markup=_cash_holder_kb())
             return
-        await _show_confirm(msg, state)
+        await _ask_bday_or_confirm(msg, state)
         return
     if text not in CLEANING_EXPENSE_CATEGORIES:
         await msg.answer("Выберите категорию кнопкой или «Готово».", reply_markup=_expense_category_kb())
@@ -706,7 +709,70 @@ async def got_order_cash_holder(msg: Message, state: FSMContext, **kw) -> None:
             fn, ln = await admin_foreman_name(conn, msg.from_user.id, msg.from_user.full_name)
             name = _foreman_display(fn, ln)
     await state.update_data(order_cash_holder=holder, order_foreman_name=name)
+    await _ask_bday_or_confirm(msg, state)
+
+
+BDAY_QUESTION = "Если знаете ДР клиента, введите ДД.ММ (или '-' чтобы пропустить):"
+BDAY_FORMAT_ERROR = "Формат ДР: ДД.MM (например 05.11) или '-' чтобы пропустить"
+
+
+def _bday_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="-")], [KeyboardButton(text="Отмена")]],
+        resize_keyboard=True,
+    )
+
+
+def parse_bday_ddmm(text: str | None) -> date | None:
+    """«ДД.ММ» → дата с условным 2000 годом (как в химчистке, bot.py got_bday);
+    2000 — високосный, поэтому 29.02 проходит. Иначе None."""
+    m = re.fullmatch(r"(\d{2})\.(\d{2})", (text or "").strip())
+    if not m:
+        return None
+    try:
+        return date(2000, int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+async def _ask_bday_or_confirm(msg: Message, state: FSMContext) -> None:
+    """Перед подтверждением уборки спросить ДР клиента — только если в базе
+    его нет и в этом проведении ещё не спрашивали (повторный заход на шаг
+    «Оля / Дима» вопрос не повторяет). ДР нужен для поздравления и бонусов
+    ко дню рождения: их начисляет общий `run_birthday_jobs` (bot.py) всем
+    клиентам с `clients.birthday`, и химчисткой, и уборкой."""
+    data = await state.get_data()
+    if data.get("client_has_birthday") or data.get("bday_asked"):
+        await _show_confirm(msg, state)
+        return
+    await state.update_data(bday_asked=True)
+    await state.set_state(CleaningOrderFSM.maybe_bday)
+    await msg.answer(BDAY_QUESTION, reply_markup=_bday_kb())
+
+
+@router.message(CleaningOrderFSM.maybe_bday, F.text)
+async def got_order_bday(msg: Message, state: FSMContext) -> None:
+    text = (msg.text or "").strip()
+    if text == "-":
+        await state.update_data(new_birthday=None)
+        await _show_confirm(msg, state)
+        return
+    bday = parse_bday_ddmm(text)
+    if bday is None:
+        await msg.answer(BDAY_FORMAT_ERROR, reply_markup=_bday_kb())
+        return
+    # В состоянии — строкой ISO, не date: так данные FSM остаются простыми.
+    await state.update_data(new_birthday=bday.isoformat())
     await _show_confirm(msg, state)
+
+
+def _bday_display(iso: str | None) -> str | None:
+    if not iso:
+        return None
+    try:
+        return date.fromisoformat(iso).strftime("%d.%m")
+    except ValueError:
+        return None
 
 
 async def _show_confirm(msg: Message, state: FSMContext) -> None:
@@ -725,6 +791,9 @@ async def _show_confirm(msg: Message, state: FSMContext) -> None:
         f"Бонусы: списано {int(used)}, начислено {earned}",
         "Оплата:",
     ]
+    bday_text = _bday_display(data.get("new_birthday"))
+    if bday_text:
+        lines.insert(2, f"ДР: {bday_text}")
     for p in payments:
         lines.append(f"  • {p['method']}: {_money_str(Decimal(p['amount']))}₽")
     if expenses:
@@ -761,6 +830,7 @@ async def _enqueue_cleaning_order_report(
     profit: Decimal,
     balance_after: Decimal,
     olya_balance: Decimal | None = None,
+    birthday_display: str | None = None,
 ) -> None:
     """Кладёт проведённую уборку в очередь `pending_order_reports`
     (`kind='cleaning'`). Сообщение в кассу клининга уйдёт из
@@ -787,6 +857,7 @@ async def _enqueue_cleaning_order_report(
         "profit": str(profit),
         "balance_after": str(balance_after),
         "olya_balance": str(olya_balance) if olya_balance is not None else None,
+        "birthday_display": birthday_display,
     }
     await conn.execute(
         """
@@ -910,6 +981,17 @@ async def do_provesti(msg: Message, state: FSMContext, **kw) -> None:
                 await state.clear()
                 return
             order_id = order_row["id"]
+
+            new_bday_iso = data.get("new_birthday")
+            if new_bday_iso:
+                # Известный ДР не перезаписываем: его могли ввести раньше,
+                # в химчистке или админом.
+                await conn.execute(
+                    "UPDATE clients SET birthday=$1, last_updated=NOW() "
+                    "WHERE id=$2 AND birthday IS NULL",
+                    date.fromisoformat(new_bday_iso),
+                    client_id,
+                )
 
             for p in payments:
                 method = p["method"]
@@ -1039,6 +1121,7 @@ async def do_provesti(msg: Message, state: FSMContext, **kw) -> None:
                 profit=profit,
                 balance_after=balance_after,
                 olya_balance=olya_balance,
+                birthday_display=_bday_display(data.get("new_birthday")),
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("cleaning order report enqueue failed for order_id=%s: %s", order_id, e)
