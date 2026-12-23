@@ -7,9 +7,14 @@
 строкой ISO с условным 2000 годом.
 """
 
+import os
 import unittest
+from datetime import date
 from decimal import Decimal
 from unittest import mock
+from unittest.mock import AsyncMock
+
+import asyncpg
 
 import cleaning.handlers as handlers
 from cleaning.format import format_order_provided_alert
@@ -202,6 +207,125 @@ class BdayDisplayAndReportTests(unittest.TestCase):
 
     def test_report_without_birthday(self):
         self.assertNotIn("ДР", self._report())
+
+
+TEST_DB_DSN = os.environ.get("TEST_DB_DSN")
+SCHEMA = "cleaning_birthday_test"
+CLIENT = 801
+FOREMAN_TG = 998
+
+
+class _DbMessage:
+    def __init__(self):
+        self.from_user = type("U", (), {"id": FOREMAN_TG})()
+        self.answer = AsyncMock()
+
+
+@unittest.skipUnless(TEST_DB_DSN, "TEST_DB_DSN не задан — нужен настоящий Postgres")
+class ProvestiSavesBirthdayTests(unittest.IsolatedAsyncioTestCase):
+    """Живая база, как в tests/test_bonus_cleaning.py: урезанные таблицы в своей
+    схеме; касса, остатки и письма мокнуты."""
+
+    async def asyncSetUp(self):
+        admin = await asyncpg.connect(dsn=TEST_DB_DSN)
+        await admin.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+        await admin.execute(f"CREATE SCHEMA {SCHEMA}")
+        await admin.close()
+        self.pool = await asyncpg.create_pool(
+            dsn=TEST_DB_DSN, min_size=1, max_size=2,
+            server_settings={"search_path": SCHEMA})
+        async with self.pool.acquire() as conn:
+            await conn.execute("""
+                CREATE TABLE clients (
+                    id bigint PRIMARY KEY,
+                    full_name text,
+                    phone text,
+                    address text,
+                    birthday date,
+                    bonus_balance integer NOT NULL DEFAULT 0,
+                    last_updated timestamptz
+                );
+                CREATE TABLE bonus_transactions (
+                    id bigserial PRIMARY KEY,
+                    delta integer NOT NULL,
+                    reason text,
+                    created_at timestamptz DEFAULT now(),
+                    happened_at timestamptz DEFAULT now(),
+                    client_id bigint,
+                    expires_at timestamptz,
+                    meta jsonb NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE cleaning_foremen (
+                    id serial PRIMARY KEY, fn text, ln text, tg_user_id bigint,
+                    is_active boolean NOT NULL DEFAULT true
+                );
+                CREATE TABLE cleaning_orders (
+                    id serial PRIMARY KEY, client_id bigint, foreman_id integer,
+                    address text, comment text, total_amount numeric,
+                    bonuses_used integer, bonuses_earned integer,
+                    client_op_id text UNIQUE
+                );
+                CREATE TABLE cleaning_order_payments (
+                    order_id integer, method text, amount numeric
+                );
+            """)
+            await conn.execute(
+                "INSERT INTO cleaning_foremen (fn, ln, tg_user_id) VALUES ('Ольга', '', $1)",
+                FOREMAN_TG)
+
+    async def asyncTearDown(self):
+        await self.pool.close()
+        admin = await asyncpg.connect(dsn=TEST_DB_DSN)
+        await admin.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+        await admin.close()
+
+    async def _provesti(self, new_birthday):
+        data = {
+            "client_id": CLIENT,
+            "total_amount": "5500",
+            "bonus_spend": 0,
+            "payments": [{"method": "Наличные", "amount": "5500"}],
+            "client_op_id": f"op-bday-{new_birthday}",
+            "comment": None,
+            "expenses": [],
+            "is_wire_payment": False,
+            "phone_norm": "+70000000001",
+            "client_name": None,
+            "new_birthday": new_birthday,
+        }
+        report = AsyncMock()
+        with mock.patch.object(handlers, "record_income", AsyncMock()), \
+             mock.patch.object(handlers, "record_expense", AsyncMock()), \
+             mock.patch.object(handlers, "get_cleaning_balance", AsyncMock(return_value=Decimal("0"))), \
+             mock.patch.object(handlers, "get_olya_balance", AsyncMock(return_value=Decimal("0"))), \
+             mock.patch.object(handlers, "_enqueue_cleaning_completed_notifications", AsyncMock()), \
+             mock.patch.object(handlers, "_enqueue_cleaning_order_report", report):
+            await handlers.do_provesti(_DbMessage(), FakeState(data), pool=self.pool)
+        async with self.pool.acquire() as conn:
+            bday = await conn.fetchval("SELECT birthday FROM clients WHERE id=$1", CLIENT)
+        return bday, report
+
+    async def test_empty_birthday_is_saved(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO clients (id, full_name) VALUES ($1, 'Клиент')", CLIENT)
+        bday, report = await self._provesti("2000-11-05")
+        self.assertEqual(bday, date(2000, 11, 5))
+        self.assertEqual(report.await_args.kwargs["birthday_display"], "05.11")
+
+    async def test_known_birthday_not_overwritten(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO clients (id, full_name, birthday) VALUES ($1, 'Клиент', $2)",
+                CLIENT, date(1990, 3, 8))
+        bday, _ = await self._provesti("2000-11-05")
+        self.assertEqual(bday, date(1990, 3, 8))
+
+    async def test_skipped_birthday_writes_nothing(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("INSERT INTO clients (id, full_name) VALUES ($1, 'Клиент')", CLIENT)
+        bday, report = await self._provesti(None)
+        self.assertIsNone(bday)
+        self.assertIsNone(report.await_args.kwargs["birthday_display"])
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ actor: claude (Opus 5.5, облачная сессия)
 scope: рабочий бот, контур `cleaning/` и строка отчёта в `bot.py`; ветка `feature/cleaning-birthday`; база, сервер и amoCRM не трогали
 
 - Шаг `maybe_bday` в проведении уборки, запись ДР только в пустой `clients.birthday`, строка ДР в подтверждении и отчёте — `docs/journal/2026-12-23-ДР-в-уборке.md`, ТЗ `docs/plans/2026-12-24-ДР-в-уборке.md`.
-- Тесты `tests/test_cleaning_birthday.py` написаны, здесь не запускались (только `py_compile`).
+- Тесты: `tests/test_cleaning_birthday.py` (17, три — с живой базой); весь набор рабочего бота с локальным Postgres — 1087 прошли.
 - Deploy SHA: не применимо (не выкатывалось).
 - Notes: слияние и выкатка — по слову владельца; `TODO.md`, «Сейчас».
 
