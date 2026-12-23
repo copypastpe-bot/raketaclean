@@ -258,6 +258,51 @@ class MainChannelRuleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows["tg"]["status"], "empty")
         self.assertEqual(rows["max"]["status"], "empty")
 
+    async def _last_inbound(self, client_id: int, key: str):
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT last_inbound_at FROM client_channels WHERE client_id = $1 AND channel = $2",
+                client_id, key,
+            )
+
+    _TG_MAIN = (("wa", "empty", 11), ("tg", "priority", 12), ("max", "empty", None))
+
+    async def test_updated_event_does_not_move_main(self):
+        client_id = await self._client(channels=self._TG_MAIN)
+        for field in ("event", "action"):
+            with self.subTest(field=field):
+                payload = _real_payload(NUMBER_WA, user_id=11)
+                payload[field] = " Channel.Message.Updated "
+
+                await bot.handle_wahelp_inbound(payload)
+
+                self.assertEqual((await self._statuses(client_id))["tg"], "priority")
+                self.assertEqual((await self._statuses(client_id))["wa"], "empty")
+                self.assertIsNone(await self._last_inbound(client_id, "wa"))
+
+    async def test_updated_event_keeps_closed_and_flag(self):
+        client_id = await self._client(channels=(("wa", "unavailable", 11), ("tg", "priority", 12),
+                                                 ("max", "empty", None)))
+        await self._set_requires_connection(client_id)
+        snapshot = await self._snapshot()
+
+        payload = _real_payload(NUMBER_WA, user_id=11)
+        payload["event"] = "channel.message.updated"
+        await bot.handle_wahelp_inbound(payload)
+
+        self.assertEqual(await self._snapshot(), snapshot)
+        self.assertEqual(await self._requires_connection(), [(client_id, True)])
+
+    async def test_created_event_moves_main(self):
+        client_id = await self._client(channels=self._TG_MAIN)
+        payload = _real_payload(NUMBER_WA, user_id=11)
+        payload["event"] = "channel.message.created"
+
+        await bot.handle_wahelp_inbound(payload)
+
+        self.assertEqual((await self._statuses(client_id))["wa"], "priority")
+        self.assertEqual((await self._statuses(client_id))["tg"], "empty")
+
     async def test_message_switches_back(self):
         client_id = await self._client()
         await bot.handle_wahelp_inbound(_payload(UUID_MAX2, user_id=4242))

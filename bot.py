@@ -5091,8 +5091,12 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     # Устройство входящего — без номеров и текста (Р-32, проба второго MAX).
     logger.info("WAHelp входящее: %s", _inbound_shape(data))
     # Клиент написал — его мессенджер становится основным (Р-32). До проверок
-    # текста: фото без подписи — тоже «клиент написал».
-    await _note_client_channel(data)
+    # текста: фото без подписи — тоже «клиент написал». `channel.message.updated`
+    # Wahelp шлёт, когда у СТАРОГО сообщения сменился статус: время старого
+    # сообщения стало бы «сейчас», а закрытый мессенджер вернулся бы — пропускаем.
+    event_name = str(payload.get("event") or payload.get("action") or "").strip().lower()
+    if event_name != "channel.message.updated":
+        await _note_client_channel(data)
     channel_alias = None
     channel_uuid = None
     channel_info = data.get("channel")
@@ -5136,6 +5140,9 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     senders: list[asyncpg.Record] = []
     if last_channel.lookup_enabled():
         digits = _inbound_phone_digits(data, use_uid=False)
+        # Меньше 10 цифр — это код аккаунта, а не номер: номера нет.
+        if digits and len(digits) < 10:
+            digits = None
         if not digits:
             senders = await _clients_by_sender(data)
     if not digits and not senders:

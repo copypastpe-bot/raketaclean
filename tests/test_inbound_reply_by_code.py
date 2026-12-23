@@ -550,6 +550,31 @@ class InboundReplyByCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._status(lead_id), "planned")
         self.assertIsNone(await self._rating(order_id))
 
+    async def test_short_phone_is_not_phone(self):
+        client_id = await self._client()
+        lead_id = await self._question(client_id, lead_id=501, asked_sent_at=_ago(hours=2))
+
+        handled = await bot.handle_wahelp_inbound(_payload("Да", phone="123456789"))
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._status(lead_id), "confirmed")
+
+    async def test_short_phone_switch_off_as_before(self):
+        client_id = await self._client()
+        lead_id = await self._question(client_id, lead_id=501, asked_sent_at=_ago(hours=2))
+
+        with mock.patch.object(last_channel, "LOOKUP_ENABLED", False):
+            self.assertFalse(await bot.handle_wahelp_inbound(_payload("Да", phone="123456789")))
+        self.assertEqual(await self._status(lead_id), "planned")
+
+    async def test_short_phone_unknown_code_as_before(self):
+        client_id = await self._client()
+        lead_id = await self._question(client_id, lead_id=501, asked_sent_at=_ago(hours=2))
+
+        self.assertFalse(await bot.handle_wahelp_inbound(
+            _payload("Да", phone="123456789", code=UNKNOWN_CODE)))
+        self.assertEqual(await self._status(lead_id), "planned")
+
     async def test_code_of_other_channel_ignored(self):
         client_id = await self._client(channel="tg")
         lead_id = await self._question(client_id, lead_id=501, asked_sent_at=_ago(hours=2))
