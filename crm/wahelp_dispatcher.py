@@ -979,6 +979,7 @@ async def _set_channel_status(
             UPDATE client_channels
             SET status = 'dead',
                 dead_set_at = $3,
+                closed_at = NOW(),
                 last_error_at = $3,
                 last_error_code = COALESCE($4, last_error_code),
                 updated_at = NOW()
@@ -992,6 +993,8 @@ async def _set_channel_status(
         return
 
     if status == "unavailable":
+        # Сюда приходит только «слишком много попыток» (`_mark_rate_limited`): мессенджер
+        # не закрылся, `closed_at` не ставим. Зависание — `bot._mark_hung_channel`.
         await conn.execute(
             f"""
             UPDATE client_channels
@@ -1028,6 +1031,8 @@ async def mark_client_main_channel(
     client_id: int,
     channel: ChannelKind,
     wahelp_user_id: int | None,
+    *,
+    inbound_at: datetime | None = None,
 ) -> None:
     """Клиент написал из этого мессенджера — он основной (Р-32).
 
@@ -1037,23 +1042,31 @@ async def mark_client_main_channel(
     в `empty`. Пометка «нет ни одного мессенджера» (`clients.wahelp_requires_connection`)
     снимается, как при удачной отправке (`_persist_user_id`), — только если стоит (Р-35 п. 1).
     `clients.wahelp_preferred_channel` не трогается.
+
+    `inbound_at` — когда клиент написал (не передано — сейчас): в `last_inbound_at`
+    остаётся более позднее из прежнего и нового. Время закрытия `closed_at`
+    не очищается (Р-42).
     """
     key = CHANNEL_TO_KEY[channel]
     async with conn.transaction():
         await conn.execute(
             """
-            INSERT INTO client_channels (client_id, phone, channel, wahelp_user_id, status, priority_set_at)
-            VALUES ($1, (SELECT phone FROM clients WHERE id = $1), $2, $3, 'priority', NOW())
+            INSERT INTO client_channels (client_id, phone, channel, wahelp_user_id, status, priority_set_at,
+                                         last_inbound_at)
+            VALUES ($1, (SELECT phone FROM clients WHERE id = $1), $2, $3, 'priority', NOW(),
+                    COALESCE($4::timestamptz, NOW()))
             ON CONFLICT (client_id, channel) DO UPDATE
             SET status = 'priority',
                 priority_set_at = NOW(),
                 unavailable_set_at = NULL,
                 wahelp_user_id = COALESCE(EXCLUDED.wahelp_user_id, client_channels.wahelp_user_id),
+                last_inbound_at = GREATEST(client_channels.last_inbound_at, EXCLUDED.last_inbound_at),
                 updated_at = NOW()
             """,
             client_id,
             key,
             wahelp_user_id,
+            inbound_at,
         )
         await conn.execute(
             """

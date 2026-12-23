@@ -1,7 +1,7 @@
 # Карта функций `crm/wahelp_dispatcher.py`
 
-Дата: 2026-12-17
-Файл: `crm/wahelp_dispatcher.py`, строк: 1307
+Дата: 2026-12-23
+Файл: `crm/wahelp_dispatcher.py`, строк: 1320
 Объявлений верхнего уровня (`grep -cE "^(async def|def|class) " crm/wahelp_dispatcher.py`): 48.
 
 Маршрутизация писем клиентам и лидам через Wahelp: выбор канала (WhatsApp → Telegram → новый MAX →
@@ -50,15 +50,15 @@
 | 844 | `_build_channel_sequence_v2` | Цепочка клиента: сначала основной, потом свободные каналы по порядку |
 | 875 | `_touch_channel_attempt` | Отметить попытку отправки в канале |
 | 891 | `_touch_channel_error` | Отметить ошибку отправки в канале; `only_main` — только если строка основная (`priority`), условием в той же команде (Р-32) |
-| 918 | `_set_channel_status` | Сменить статус канала клиента (`priority` / `dead` / `unavailable` / `empty`); `keep_main` — `empty` и `unavailable` не трогают строку `priority`, условием в той же команде, без отдельного чтения (Р-32) |
-| 1026 | `mark_client_main_channel` | Клиент написал из канала — канал основной (Р-32, задача 3): одной транзакцией строка заводится при отсутствии и становится `priority` из любого статуса (`unavailable_set_at` сброшен, код собеседника — новый или прежний), прочие `priority` клиента — в `empty`, пометка «нет ни одного мессенджера» `clients.wahelp_requires_connection` снимается, если стоит, как в `_persist_user_id` (Р-35 п. 1); `clients.wahelp_preferred_channel` не трогает |
-| 1079 | `_is_channel_dead` | Канал клиента помечен `dead` |
-| 1095 | `_client_channel_user_id` | Адрес клиента в канале из его строки `client_channels` |
-| 1112 | `_get_dead_channels` | Мёртвые каналы контакта (для не-клиентов — пусто) |
-| 1132 | `_mark_channel_dead` | Пометить канал клиента `dead` |
-| 1143 | `_resolve_dead_channel` | Вернуть канал в `empty` после удачной отправки (`send_with_rules`, `send_via_channel`); основной при правиле Р-32 — без изменений (`keep_main`, условием в команде) |
-| 1149 | `_mark_rate_limited` | «Слишком много попыток» (`send_with_rules`, `send_via_channel`): канал в `unavailable`; при правиле Р-32 основной — только ошибка (`_touch_channel_error(only_main)`), прочие — `unavailable` (`keep_main`), каждая команда решает по статусу строки в момент записи; правило «два зависания подряд» (Р-35 п. 2) сюда не относится |
-| 1162 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
-| 1173 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
-| 1188 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
-| 1268 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |
+| 918 | `_set_channel_status` | Сменить статус канала клиента (`priority` / `dead` / `unavailable` / `empty`); `keep_main` — `empty` и `unavailable` не трогают строку `priority`, условием в той же команде, без отдельного чтения (Р-32); `dead` пишет время закрытия `closed_at`, `unavailable` (сюда — только «слишком много попыток») — нет (Р-42) |
+| 1029 | `mark_client_main_channel` | Клиент написал из канала — канал основной (Р-32, задача 3): одной транзакцией строка заводится при отсутствии и становится `priority` из любого статуса (`unavailable_set_at` сброшен, код собеседника — новый или прежний), прочие `priority` клиента — в `empty`, пометка «нет ни одного мессенджера» `clients.wahelp_requires_connection` снимается, если стоит, как в `_persist_user_id` (Р-35 п. 1); `clients.wahelp_preferred_channel` не трогает; `last_inbound_at` — более позднее из прежнего и `inbound_at` (не передан — сейчас), `closed_at` не очищает (Р-42) |
+| 1092 | `_is_channel_dead` | Канал клиента помечен `dead` |
+| 1108 | `_client_channel_user_id` | Адрес клиента в канале из его строки `client_channels` |
+| 1125 | `_get_dead_channels` | Мёртвые каналы контакта (для не-клиентов — пусто) |
+| 1145 | `_mark_channel_dead` | Пометить канал клиента `dead` |
+| 1156 | `_resolve_dead_channel` | Вернуть канал в `empty` после удачной отправки (`send_with_rules`, `send_via_channel`); основной при правиле Р-32 — без изменений (`keep_main`, условием в команде) |
+| 1162 | `_mark_rate_limited` | «Слишком много попыток» (`send_with_rules`, `send_via_channel`): канал в `unavailable`; при правиле Р-32 основной — только ошибка (`_touch_channel_error(only_main)`), прочие — `unavailable` (`keep_main`), каждая команда решает по статусу строки в момент записи; правило «два зависания подряд» (Р-35 п. 2) сюда не относится |
+| 1175 | `_handle_messenger_missing` | «Мессенджер не подключён» — канал клиента в `dead` |
+| 1186 | `_ensure_user_id` | Завести или найти контакт в канале Wahelp по телефону |
+| 1201 | `_persist_user_id` | Сохранить адрес контакта: колонка `clients` (у нового MAX её нет) и `client_channels`, снять «требует подключения» |
+| 1281 | `_mark_requires_connection` | Пометить контакт «требует подключения» и записать в `wahelp_delivery_issues` |

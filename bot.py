@@ -953,6 +953,14 @@ async def ensure_client_channels_schema(conn: asyncpg.Connection) -> None:
         );
         """
     )
+    # Когда клиент писал и когда мессенджер закрылся (Р-42) — зеркало миграции 0022.
+    await conn.execute(
+        """
+        ALTER TABLE client_channels
+            ADD COLUMN IF NOT EXISTS last_inbound_at timestamptz,
+            ADD COLUMN IF NOT EXISTS closed_at timestamptz;
+        """
+    )
     await conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS uq_client_channels_client_channel
@@ -4839,6 +4847,18 @@ def _inbound_phone_digits(data: Mapping[str, Any], *, use_uid: bool = True) -> s
     return digits_norm or digits_raw or None
 
 
+def _sender_code(data: Mapping[str, Any]) -> int | None:
+    """Код собеседника во входящем WAHelp (`user.id`): целое больше нуля, иное — None."""
+    user_info = data.get("user")
+    raw_id = user_info.get("id") if isinstance(user_info, Mapping) else None
+    code = None
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        code = raw_id
+    elif isinstance(raw_id, str) and re.fullmatch(r"[0-9]+", raw_id.strip()):
+        code = int(raw_id.strip())
+    return code if code is not None and code > 0 else None
+
+
 async def _note_client_channel(data: Mapping[str, Any]) -> None:
     """Мессенджер, из которого клиент написал, — его основной (Р-32).
 
@@ -4850,8 +4870,9 @@ async def _note_client_channel(data: Mapping[str, Any]) -> None:
     Правило работает при `WAHELP_MAIN_CHANNEL_RULE_ENABLED` и только для
     включённых клиентских каналов (WhatsApp, Telegram, оба MAX). Клиент — по
     номеру в `clients.phone_digits` (без `uid`, Р-36), без номера или не найден
-    по номеру — по коду собеседника (`user.id`) в строке этого канала
-    `client_channels`. Не узнали — ничего. Ошибка пишется в журнал без номера
+    по номеру — по коду собеседника (`_sender_code`) в строке этого канала
+    `client_channels`: код записан у нескольких клиентов — основной ставится
+    у всех (Р-42). Не узнали — ничего. Ошибка пишется в журнал без номера
     и текста, обработчик идёт дальше.
     """
     if pool is None:
@@ -4862,16 +4883,7 @@ async def _note_client_channel(data: Mapping[str, Any]) -> None:
         key = wahelp_dispatcher.CHANNEL_TO_KEY.get(kind)
         if key is None:
             return
-        # Код собеседника — только целое число; иное считаем отсутствующим.
-        sender_id = None
-        user_info = data.get("user")
-        raw_id = user_info.get("id") if isinstance(user_info, Mapping) else None
-        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
-            sender_id = raw_id
-        elif isinstance(raw_id, str) and re.fullmatch(r"[0-9]+", raw_id.strip()):
-            sender_id = int(raw_id.strip())
-        if sender_id is not None and sender_id <= 0:
-            sender_id = None
+        sender_id = _sender_code(data)
         digits = _inbound_phone_digits(data, use_uid=False)
         async with pool.acquire() as conn:
             client_id = None
@@ -4902,19 +4914,20 @@ async def _note_client_channel(data: Mapping[str, Any]) -> None:
             if (not wahelp_dispatcher.MAIN_CHANNEL_RULE_ENABLED
                     or not wahelp_dispatcher.is_channel_enabled(kind)):
                 return
+            client_ids = [] if client_id is None else [client_id]
             if client_id is None and sender_id is not None:
-                client_id = await conn.fetchval(
+                rows = await conn.fetch(
                     """
                     SELECT client_id FROM client_channels
                     WHERE channel = $1 AND wahelp_user_id = $2
-                    LIMIT 1
+                    ORDER BY client_id
                     """,
                     key,
                     sender_id,
                 )
-            if client_id is None:
-                return
-            await wahelp_dispatcher.mark_client_main_channel(conn, client_id, kind, sender_id)
+                client_ids = [row["client_id"] for row in rows]
+            for found_id in client_ids:
+                await wahelp_dispatcher.mark_client_main_channel(conn, found_id, kind, sender_id)
     except Exception as exc:  # noqa: BLE001
         # Только вид ошибки: в её тексте может оказаться номер.
         logger.warning("WAHelp: основной канал по входящему не записан (канал %s): %s",
@@ -7093,6 +7106,7 @@ async def _mark_hung_channel(conn: asyncpg.Connection, client_id: int, channel_k
     позже последнего «доставлено» (`last_success_at`) и позже того, как канал стал
     основным (`priority_set_at`, его ставят и «доставлено», и сообщение клиента), —
     снимает основной, как раньше (Р-35 п. 2). Прочие строки — `unavailable`.
+    Вместе с `unavailable` пишется время закрытия `closed_at` (Р-42).
     Решение «трогать ли строку» — условием в самих командах, без отдельного
     чтения: сообщение клиента между чтением и записью не затрёт основной.
     """
@@ -7100,6 +7114,7 @@ async def _mark_hung_channel(conn: asyncpg.Connection, client_id: int, channel_k
         UPDATE client_channels
         SET status = 'unavailable',
             unavailable_set_at = NOW(),
+            closed_at = NOW(),
             last_error_at = NOW(),
             last_error_code = 'sent_timeout',
             priority_set_at = NULL,
