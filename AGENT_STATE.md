@@ -8,8 +8,8 @@
 > Запрещены вывод команд, квитанции деплоя, разделы «проверено» с командами.
 
 project: raketaclean
-last_updated: 2026-12-21
-updated_by: claude (Opus 5.5)
+last_updated: 2026-12-23
+updated_by: claude (Opus 5.6)
 status: active
 confidence: high
 
@@ -20,7 +20,7 @@ confidence: high
 ## Current State
 
 - **Код:** `main` запушен до `e343847` (17.12); сверху — 21.12, пуш по слову владельца. На сервере: рабочий бот `9396694`, админ-бот `8871f87`.
-- **Рабочий бот** — `9396694` (17.12, миграция 0021; Р-32, Р-36 выключены). `switches.env`: `WAHELP_CLIENTS_MAX2_*` (выключатель `0`), `WAHELP_CLIENTS_*_CHANNEL_NUMBER` (Р-36) и `WAHELP_MAIN_CHANNEL_RULE_ENABLED=0` (17.12, `.bak-2026-12-17`), `LEADCALL_APPLY_ENABLED=1` (13.12), `DAILY_SEND_LIMIT=90` и `BONUS_BURN_WARNINGS_ENABLED=1` (11.12, копия `.bak-2026-12-11`), `CLEANING_OLYA_FOREMAN_ID=2` (30.10). Автозапуск обоих ботов — `enabled`.
+- **Рабочий бот** — `9396694` (17.12, миграция 0021; Р-32, Р-36 включены 23.12, Р-40). `switches.env`: `WAHELP_CLIENTS_MAX2_ENABLED=1` и `WAHELP_MAIN_CHANNEL_RULE_ENABLED=1` (23.12, `.bak-2026-12-23-1748`), `WAHELP_CLIENTS_*_CHANNEL_NUMBER` (Р-36), `LEADCALL_APPLY_ENABLED=1` (13.12), `DAILY_SEND_LIMIT=90` и `BONUS_BURN_WARNINGS_ENABLED=1` (11.12, копия `.bak-2026-12-11`), `CLEANING_OLYA_FOREMAN_ID=2` (30.10). Автозапуск обоих ботов — `enabled`.
 - **Админ-бот** — `8871f87` (16.12 13:09, миграция 024); `LEADCALL_PROBE_PHONE` в `.env` (15.12).
 - **Служба оповещений** — `9bb07a0` (23.09). Миграции: рабочий бот до 0021, админ-бот до 024.
 - **Тесты:** рабочий бот 963, админ-бот 1560 (9 пропусков), служба 114.
