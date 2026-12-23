@@ -570,14 +570,17 @@ async def send_via_channel(
     send_text = _with_contact_footer(text, channel, event_key)
     try:
         user_id = None
-        if channel == WHATSAPP_CHANNEL:
-            user_id = contact.wa_user_id
-        elif channel == TELEGRAM_CHANNEL:
-            user_id = contact.tg_user_id
-        elif channel == MAX_CHANNEL:
-            user_id = contact.max_user_id
-        elif channel == MAX2_CHANNEL and contact.recipient_kind == "client":
+        if contact.recipient_kind == "client":
+            # Сначала строка канала: код, который назвал робот (Р-42), и код нового MAX
+            # есть только в ней.
             user_id = await _client_channel_user_id(conn, contact.client_id, channel)
+        if not user_id:
+            if channel == WHATSAPP_CHANNEL:
+                user_id = contact.wa_user_id
+            elif channel == TELEGRAM_CHANNEL:
+                user_id = contact.tg_user_id
+            elif channel == MAX_CHANNEL:
+                user_id = contact.max_user_id
         if user_id:
             response = await send_text_message(channel, user_id=user_id, text=send_text)
         else:

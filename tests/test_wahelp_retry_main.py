@@ -460,6 +460,57 @@ class RetryKeepsMainChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(max2["status"], "priority")
         self.assertEqual(max2["priority_set_at"], PRIORITY_AT)
 
+    # --- код собеседника при повторе: сначала строка канала, потом колонка `clients` ---
+
+    async def _retry_via(self, channel, key, *, row_code, kind="client", **codes):
+        """Повтор в `channel`: в строке канала код `row_code`, в колонках `clients` — `codes`.
+        Возвращает, на какой код ушло письмо, и код в строке после отправки."""
+        self._start(self._flags(rule=True))
+        send = mock.AsyncMock(return_value={"id": "m"})
+        self.ensure = mock.AsyncMock(return_value=888)
+        self._start([
+            mock.patch.object(wd, "MAX_CHANNEL_ENABLED", True),
+            mock.patch.object(wd, "send_text_message", send),
+            mock.patch.object(wd, "ensure_user_in_channel", self.ensure),
+        ])
+        async with self.pool.acquire() as conn:
+            client_id = await self._client(conn)
+            await self._channel(conn, client_id, key, "empty", user_id=row_code)
+            contact = wd.ClientContact(client_id=client_id, phone=CLIENT_PHONE, name="Анна Клиентова",
+                                       recipient_kind=kind, **codes)
+            await wd.send_via_channel(conn, contact, channel, text="Текст", event_key="order_created")
+            stored = await conn.fetchval(
+                "SELECT wahelp_user_id FROM client_channels WHERE client_id = $1 AND channel = $2",
+                client_id, key,
+            )
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args, (channel,))
+        return send.await_args.kwargs["user_id"], stored
+
+    async def test_retry_uses_code_from_channel_row(self):
+        # Код назвал робот: он только в строке канала, колонка в `clients` пуста.
+        for channel, key in (("clients_tg", "tg"), ("clients_wa", "wa"), ("clients_max", "max")):
+            with self.subTest(channel=channel):
+                self.assertEqual(await self._retry_via(channel, key, row_code=777), (777, 777))
+                self.ensure.assert_not_awaited()
+
+    async def test_retry_uses_column_when_row_has_no_code(self):
+        sent_to, _ = await self._retry_via("clients_tg", "tg", row_code=None, tg_user_id=22)
+        self.assertEqual(sent_to, 22)
+        self.ensure.assert_not_awaited()
+
+    async def test_retry_prefers_row_over_column(self):
+        self.assertEqual(await self._retry_via("clients_tg", "tg", row_code=777, tg_user_id=22), (777, 777))
+
+    async def test_retry_without_any_code_goes_by_phone(self):
+        self.assertEqual(await self._retry_via("clients_tg", "tg", row_code=None), (888, 888))
+        self.ensure.assert_awaited_once()
+
+    async def test_retry_of_lead_ignores_client_row(self):
+        # Номер лида может совпасть с номером клиента: чужая строка канала лиду не адрес.
+        sent_to, _ = await self._retry_via("clients_tg", "tg", row_code=777, kind="lead", tg_user_id=22)
+        self.assertEqual(sent_to, 22)
+
     async def test_main_survives_send_then_retry_delivery(self):
         client_id, _ = await self._send_via_max2_main(rule=True)
         async with self.pool.acquire() as conn:
