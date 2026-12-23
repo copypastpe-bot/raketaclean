@@ -235,8 +235,8 @@ from crm import (
     set_missing_messenger_logger,
 )
 # Флаги каналов (MAX2_CHANNEL_ENABLED и др.) читаются через модуль в момент вызова,
-# не копией: тесты подменяют их в wahelp_dispatcher.
-from crm import wahelp_dispatcher
+# не копией: тесты подменяют их в wahelp_dispatcher и last_channel.
+from crm import last_channel, wahelp_dispatcher
 from loyalty.burn_warning import due_burns, warning_window
 from loyalty.leadcall import apply_leadcall_bonus, apply_leadcall_stop
 from loyalty.ledger import compute_state, next_burn
@@ -447,6 +447,10 @@ for _env_name, _kind in (
     _number = (os.getenv(_env_name) or "").strip()
     if _number:
         CHANNEL_NUMBER_TO_KIND[_number] = _kind
+# Робот crm-agent: где клиент писал последним (Р-41, Р-42). Выключатель —
+# LAST_CHANNEL_LOOKUP_ENABLED в crm/last_channel.py.
+CRM_AGENT_LOOKUP_URL = (os.getenv("CRM_AGENT_LOOKUP_URL") or "").strip()
+CRM_AGENT_LOOKUP_KEY = (os.getenv("CRM_AGENT_LOOKUP_KEY") or "").strip()
 MARKETING_LOG_CHAT_ID = int(os.getenv("MARKETING_LOG_CHAT_ID", "-1005025733003"))
 MAX_ORDER_MASTERS = 5
 BDAY_TEMPLATE_KEYS = (
@@ -587,6 +591,7 @@ NOTIFICATION_RULES_PATH = BASE_DIR / "docs" / "notification_rules.json"
 
 notification_rules: NotificationRules | None = None
 notification_worker: NotificationWorker | None = None
+last_channel_client: last_channel.LastChannelClient | None = None  # один на процесс: в нём счёт сбоев
 wahelp_webhook: WahelpWebhookServer | None = None
 wire_reminder_task: asyncio.Task | None = None
 leads_promo_task: asyncio.Task | None = None
@@ -4932,6 +4937,50 @@ async def _note_client_channel(data: Mapping[str, Any]) -> None:
         # Только вид ошибки: в её тексте может оказаться номер.
         logger.warning("WAHelp: основной канал по входящему не записан (канал %s): %s",
                        kind or "?", type(exc).__name__)
+
+
+def _make_last_channel_client() -> last_channel.LastChannelClient | None:
+    """Вопросы роботу crm-agent о последнем мессенджере клиента (Р-42).
+
+    Адрес или ключ не заполнены — `None`: робота не спрашиваем, письма идут
+    как при выключенном выключателе.
+    """
+    if CRM_AGENT_LOOKUP_URL and CRM_AGENT_LOOKUP_KEY:
+        return last_channel.LastChannelClient(
+            CRM_AGENT_LOOKUP_URL,
+            CRM_AGENT_LOOKUP_KEY,
+            CHANNEL_NUMBER_TO_KIND,
+            notify=_confirmation_notify_owner,
+        )
+    if last_channel.lookup_enabled():
+        logger.warning("Где клиент писал последним: робота не спрашиваем — "
+                       "не заполнены CRM_AGENT_LOOKUP_URL или CRM_AGENT_LOOKUP_KEY")
+    return None
+
+
+async def _refresh_client_channel(entry: NotificationOutboxEntry) -> bool:
+    """Перед письмом из очереди: где клиент писал последним, тот мессенджер и основной (Р-41).
+
+    `True` — пометки «нет ни одного мессенджера» у клиента нет. Выключено, лид,
+    робот не ответил или ошибка — ответ по пометке из самого письма: оно идёт
+    по прежним правилам.
+    """
+    as_before = not entry.client_requires_connection
+    if (last_channel_client is None or entry.recipient_kind == "lead"
+            or not last_channel.lookup_enabled()):
+        return as_before
+    try:
+        # Связь с базой берём после ответа: робот может думать до трёх секунд.
+        items = await last_channel_client.fetch(entry.client_phone or "")
+        if items is None:
+            return as_before
+        async with pool.acquire() as conn:
+            return await last_channel.apply_last_channels(conn, entry.client_id, items)
+    except Exception as exc:  # noqa: BLE001
+        # Только вид ошибки: в её тексте может оказаться номер.
+        logger.warning("Письмо %s: где клиент писал последним, не применено (%s)",
+                       entry.id, type(exc).__name__)
+        return as_before
 
 
 async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
@@ -15540,7 +15589,7 @@ async def unknown(msg: Message, state: FSMContext):
     await msg.answer("Команда не распознана. Выберите действие на клавиатуре ниже.", reply_markup=kb)
 
 async def main():
-    global pool, daily_reports_task, birthday_task, bonus_correction_task, bonus_burn_warning_task, promo_task,wire_reminder_task, notification_rules, notification_worker, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task, leadcall_apply_task
+    global pool, daily_reports_task, birthday_task, bonus_correction_task, bonus_burn_warning_task, promo_task,wire_reminder_task, notification_rules, notification_worker, last_channel_client, wahelp_webhook, leads_promo_task, rewash_counter_task, sent_retry_task, dead_channels_cleanup_task, client_bot_health_task, amocrm_api_task, exchange_task, weekly_leads_task, client_messaging_task, confirmation_watch_task, reschedule_watch_task, unasked_watch_task, deferred_retry_task, address_backfill_task, pending_order_reports_task, own_heartbeat_task, unsorted_cards_task, order_close_task, leadcall_apply_task
     notification_rules = _load_notification_rules()
     pool = await asyncpg.create_pool(dsn=DB_DSN, min_size=1, max_size=5)
     dp["pool"] = pool
@@ -15707,6 +15756,7 @@ async def main():
             )
         )
     if notification_rules is not None:
+        last_channel_client = _make_last_channel_client()
         notification_worker = NotificationWorker(
             pool,
             notification_rules,
@@ -15715,6 +15765,7 @@ async def main():
             logs_chat_id=LOGS_CHAT_ID,
             before_send=_confirmation_before_send,
             after_send=_confirmation_after_send,
+            refresh_channel=_refresh_client_channel,
             client_quiet_hours=CLIENT_QUIET_HOURS_ENABLED,
         )
         notification_worker.start()

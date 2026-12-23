@@ -52,19 +52,25 @@ class NotificationWorker:
                               Awaitable[PreSendVerdict]] | None = None,
         after_send: Callable[[asyncpg.Connection, NotificationOutboxEntry],
                              Awaitable[None]] | None = None,
+        refresh_channel: Callable[[NotificationOutboxEntry],
+                                  Awaitable[bool]] | None = None,
         precheck_retry_minutes: int = 15,
         client_quiet_hours: bool = False,
     ) -> None:
         """Работник очереди — курьер: он умеет доставлять письма и больше ничего.
 
-        `before_send` и `after_send` — две точки подключения для тех, кто знает
-        про письмо больше курьера. Их заполняет `bot.py`: сам работник ничего
-        не знает ни про amoCRM, ни про ожидания подтверждения, и знать не должен.
+        `before_send`, `after_send` и `refresh_channel` — точки подключения для
+        тех, кто знает про письмо больше курьера. Их заполняет `bot.py`: сам
+        работник ничего не знает ни про amoCRM, ни про ожидания подтверждения,
+        и знать не должен.
 
         * `before_send` спрашивает «можно ли ещё слать?» — так письмо-вопрос
           не уходит по заказу, которого в CRM уже нет.
         * `after_send` получает ту же связь с базой, что и отметка «отправлено»,
           и пишет в неё факт отправки одной транзакцией с ней.
+        * `refresh_channel` перед самой отправкой уточняет, где клиент писал
+          последним (Р-41), и отвечает, есть ли куда писать: `True` — пометки
+          «нет ни одного мессенджера» нет.
 
         `client_quiet_hours` — ночная тишина: с 20:00 до 10:00 по Москве письмо
         клиенту или лиду не уходит, а ждёт 10:00. Ответы на сообщение клиента
@@ -81,6 +87,7 @@ class NotificationWorker:
         self.logs_chat_id = logs_chat_id
         self.before_send = before_send
         self.after_send = after_send
+        self.refresh_channel = refresh_channel
         self.precheck_retry_minutes = precheck_retry_minutes
         self.client_quiet_hours = client_quiet_hours
         self._task: asyncio.Task | None = None
@@ -138,10 +145,15 @@ class NotificationWorker:
             async with self.pool.acquire() as conn:
                 await cancel_outbox_entry(conn, entry, "notifications disabled")
             return
+        # Клиента с пометкой спрашиваем здесь: он мог написать уже после неё, и
+        # тогда писать есть куда. Остальных — перед самой отправкой, ниже.
+        channel_refreshed = entry.client_requires_connection
         if entry.client_requires_connection:
-            async with self.pool.acquire() as conn:
-                await cancel_outbox_entry(conn, entry, "wahelp requires connection")
-            return
+            if not await self._refresh_channel(entry):
+                async with self.pool.acquire() as conn:
+                    await cancel_outbox_entry(conn, entry, "wahelp requires connection")
+                return
+            entry.client_requires_connection = False
         if not entry.client_phone:
             async with self.pool.acquire() as conn:
                 await cancel_outbox_entry(conn, entry, "client phone missing")
@@ -186,6 +198,11 @@ class NotificationWorker:
                         retry_delay_minutes=self.precheck_retry_minutes,
                     )
                 return
+
+        # Ответ здесь не нужен: пометки у письма нет, а мессенджер отправка
+        # выберет сама по строкам `client_channels`.
+        if not channel_refreshed:
+            await self._refresh_channel(entry)
 
         contact = ClientContact(
             client_id=entry.client_id,
@@ -267,6 +284,17 @@ class NotificationWorker:
                 )
                 if self.after_send is not None:
                     await self.after_send(conn, entry)
+
+    async def _refresh_channel(self, entry: NotificationOutboxEntry) -> bool:
+        """Есть ли куда писать клиенту; сбой уточнения письмо не останавливает."""
+        if self.refresh_channel is not None:
+            try:
+                return await self.refresh_channel(entry)
+            except Exception as exc:  # noqa: BLE001
+                # Только вид ошибки: в её тексте может оказаться номер.
+                logger.warning("Письмо %s: мессенджер клиента не уточнён (%s)",
+                               entry.id, type(exc).__name__)
+        return not entry.client_requires_connection
 
     def _quiet_until(self, entry: NotificationOutboxEntry) -> datetime | None:
         """До какого часа ждать этому письму: `None` — слать сейчас."""
