@@ -316,6 +316,41 @@ class InboundReplyByCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send_text.await_args.args, ("clients_max2",))
         self.assertEqual(send_text.await_args.kwargs["user_id"], CODE)
 
+    # --- повтор старого сообщения (`channel.message.updated`, Р-43) ---
+
+    async def test_repeat_is_not_an_answer(self):
+        """Wahelp прислал старое сообщение заново — ответом на новый вопрос оно не станет.
+        Так и с номером при выключенном выключателе, и по коду при включённом."""
+        client_id = await self._client()
+        lead_id = await self._question(client_id, lead_id=501, asked_sent_at=_ago(hours=2))
+        order_id = await self._order_to_rate(client_id, requested_at=_ago(hours=3))
+        await self._promo(client_id, sent_at=_ago(days=1))
+
+        for lookup, phone in ((True, ""), (False, ANNA[2])):
+            for text in ("Да", "Нет", "А можно попозже?", "5", "Стоп", "1"):
+                with self.subTest(lookup=lookup, text=text), \
+                        mock.patch.object(last_channel, "LOOKUP_ENABLED", lookup):
+                    repeat = {"event": "channel.message.updated", **_payload(text, phone=phone)}
+
+                    self.assertFalse(await bot.handle_wahelp_inbound(repeat))
+
+                    self.assertEqual(await self._status(lead_id), "planned")
+                    self.assertIsNone(await self._rating(order_id))
+                    self.assertFalse(await self._opted_out(client_id))
+                    self.assertEqual(await self._fetchval("SELECT count(*) FROM promo_callbacks"), 0)
+        self.notify_owner.assert_not_awaited()
+        self.send.assert_not_awaited()
+
+    async def test_first_delivery_is_an_answer(self):
+        client_id = await self._client()
+        lead_id = await self._question(client_id, lead_id=501, asked_sent_at=_ago(hours=2))
+
+        handled = await bot.handle_wahelp_inbound(
+            {"event": "channel.message.created", **_payload("Да")})
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._status(lead_id), "confirmed")
+
     # --- один собеседник у двух клиентов ---
 
     async def test_shared_yes_goes_to_last_question(self):

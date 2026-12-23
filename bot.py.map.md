@@ -4,6 +4,8 @@
 Файл: `bot.py`, строк: 15919
 Объявлений верхнего уровня (`grep -c "^def \|^class \|^async def " bot.py`): 510.
 
+Обновлено 2026-12-23 (Р-43): `handle_wahelp_inbound` на `channel.message.updated` выходит сразу — повтор старого сообщения не ответ и мессенджер не меняет; число строк прежнее.
+
 Обновлено 2026-12-23 (где писал клиент, общая проверка): в `handle_wahelp_inbound` `_note_client_channel` не вызывается для события `channel.message.updated`, а «номер» короче 10 цифр при поиске по коду считается кодом аккаунта; +9 строк, номера ниже `handle_wahelp_inbound` сдвинуты.
 Обновлено 2026-12-23 (где писал клиент, ТЗ `docs/plans/2026-12-23-где-писал-клиент.md`, задача 5, Р-42): перед `handle_wahelp_inbound` — новые `_clients_by_sender`, `_reply_client_digits` и константа `_RATING_REQUEST_EVENTS` (круг правок 1: письмо выбирается по виду ответа); `handle_wahelp_inbound` при `last_channel.lookup_enabled()` без номера узнаёт клиентов по коду собеседника; `_confirmation_pending_for` принимает и несколько номеров; +107 строк, номера ниже пересчитаны.
 

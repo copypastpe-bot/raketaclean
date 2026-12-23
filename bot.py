@@ -5090,13 +5090,13 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
         return False
     # Устройство входящего — без номеров и текста (Р-32, проба второго MAX).
     logger.info("WAHelp входящее: %s", _inbound_shape(data))
-    # Клиент написал — его мессенджер становится основным (Р-32). До проверок
-    # текста: фото без подписи — тоже «клиент написал». `channel.message.updated`
-    # Wahelp шлёт, когда у СТАРОГО сообщения сменился статус: время старого
-    # сообщения стало бы «сейчас», а закрытый мессенджер вернулся бы — пропускаем.
+    # `channel.message.updated` — Wahelp повторил СТАРОЕ сообщение: сменился его статус.
+    # Старое «да» подтвердило бы новый заказ, а мессенджер стал бы основным (Р-43).
     event_name = str(payload.get("event") or payload.get("action") or "").strip().lower()
-    if event_name != "channel.message.updated":
-        await _note_client_channel(data)
+    if event_name == "channel.message.updated":
+        return False
+    # Клиент написал, пусть и фото без подписи, — мессенджер становится основным (Р-32).
+    await _note_client_channel(data)
     channel_alias = None
     channel_uuid = None
     channel_info = data.get("channel")
