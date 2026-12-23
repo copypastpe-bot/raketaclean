@@ -5021,25 +5021,29 @@ async def _clients_by_sender(data: Mapping[str, Any]) -> list[asyncpg.Record]:
         return []
 
 
-# Письма, на которые клиент отвечает цифрой или «стоп» (Р-42 п. 4); промо и
-# поздравления — по началу ключа (`_reply_client_digits`).
-_REPLY_WAITING_EVENTS = (
+# Письма, которые просят оценку (Р-42 п. 4). Письма, на которые отвечают «стоп», —
+# в запросе `_reply_client_digits`; «1» — ответ и на те, и на другие.
+_RATING_REQUEST_EVENTS = (
     "order_rating_reminder",
     "cleaning_order_rating_reminder",
     "order_completed_summary_and_rating",
-    "bonus_burn_warning",
 )
 
 
 async def _reply_client_digits(
     conn: asyncpg.Connection,
     clients: Sequence[Mapping[str, Any]],
+    *,
+    reply: str,
 ) -> str | None:
-    """Номер клиента, к которому относится оценка, «стоп» или «1» из мессенджера без номера.
+    """Номер клиента, к которому относится ответ из мессенджера без номера.
 
-    Один клиент — его номер. Несколько (один собеседник у двух клиентов) — тот, кому
-    ушло последнее письмо, ждущее цифры или «стоп», в любом мессенджере
-    (`notification_messages.sent_at`); таких писем нет или ошибка — `None`.
+    `reply` — вид ответа: `rating` (оценка), `stop` («стоп») или `interest` (чистая
+    «1» — и оценка, и отклик). Один клиент — его номер. Несколько (один собеседник у
+    двух клиентов) — тот, кому ушло последнее письмо, которое просит такой ответ, в
+    любом мессенджере (`notification_messages.sent_at`): оценку — просьбы об оценке,
+    «стоп» — сгорание бонусов, промо и поздравления, «1» — любое из них. Таких писем
+    нет или ошибка — `None`.
     """
     digits_by_id = {client["id"]: client["phone_digits"] for client in clients}
     if len(digits_by_id) == 1:
@@ -5050,14 +5054,17 @@ async def _reply_client_digits(
             SELECT client_id
             FROM notification_messages
             WHERE client_id = ANY($1::int[])
-              AND (event_key = ANY($2::text[])
-                   OR starts_with(event_key, 'promo_reengage_')
-                   OR starts_with(event_key, 'birthday_congrats_'))
+              AND (($2 AND event_key = ANY($3::text[]))
+                   OR ($4 AND (event_key = 'bonus_burn_warning'
+                               OR starts_with(event_key, 'promo_reengage_')
+                               OR starts_with(event_key, 'birthday_congrats_'))))
             ORDER BY sent_at DESC, id DESC
             LIMIT 1
             """,
             list(digits_by_id),
-            list(_REPLY_WAITING_EVENTS),
+            reply != "stop",
+            list(_RATING_REQUEST_EVENTS),
+            reply != "rating",
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("WAHelp: чей ответ из общего мессенджера, не определено (%s)",
@@ -5165,7 +5172,8 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
 
     async with pool.acquire() as conn:
         if senders:
-            digits = await _reply_client_digits(conn, senders)
+            reply = "stop" if is_stop else "interest" if is_interest else "rating"
+            digits = await _reply_client_digits(conn, senders, reply=reply)
             if digits is None:
                 return False
         client = await conn.fetchrow(

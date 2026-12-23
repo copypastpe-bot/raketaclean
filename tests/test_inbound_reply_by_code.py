@@ -6,7 +6,7 @@
 аккаунта, есть только код собеседника `user.id`. По нему бот находит клиентов в
 `client_channels` этого же мессенджера. «Да» и «нет» относятся к последнему
 заданному вопросу о заказе, оценка, «стоп» и «1» — к последнему ушедшему письму,
-которое их ждёт. Есть номер — код не смотрим. Выключено
+которое просит именно такой ответ. Есть номер — код не смотрим. Выключено
 (`LAST_CHANNEL_LOOKUP_ENABLED` или правило основного канала) — всё как раньше.
 
 На настоящем Postgres (DSN в `TEST_DB_DSN`, без него класс пропускается): своя
@@ -297,6 +297,25 @@ class InboundReplyByCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._fetchval("SELECT client_id FROM promo_callbacks"), client_id)
         self.assertEqual(self.send.await_args.kwargs["text"], bot.CLIENT_PROMO_INTEREST_REPLY)
 
+    async def test_interest_reply_goes_to_sender_messenger(self):
+        """Ответ бота на «1» идёт в новый MAX тому же собеседнику, а не в прежний основной."""
+        client_id = await self._client()
+        await self._fetchval(
+            "INSERT INTO client_channels (client_id, channel, wahelp_user_id, status, priority_set_at) "
+            "VALUES ($1, 'wa', 11, 'priority', NOW() - INTERVAL '1 day')", client_id)
+        await self._promo(client_id, sent_at=_ago(days=1))
+        self.send.side_effect = wd.send_with_rules          # настоящая отправка до Wahelp
+        send_text = mock.AsyncMock(return_value={})
+
+        with mock.patch.object(wd, "send_text_message", send_text), \
+                mock.patch.object(wd, "DAILY_SEND_LIMIT", 0):
+            handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        send_text.assert_awaited_once()
+        self.assertEqual(send_text.await_args.args, ("clients_max2",))
+        self.assertEqual(send_text.await_args.kwargs["user_id"], CODE)
+
     # --- один собеседник у двух клиентов ---
 
     async def test_shared_yes_goes_to_last_question(self):
@@ -359,24 +378,99 @@ class InboundReplyByCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await bot.handle_wahelp_inbound(_payload("Да")))
         self.assertEqual(await self._status(lead_id), "confirmed")
 
+    async def test_shared_stop_skips_rating_letter(self):
+        """«Стоп» — ответ на промо, а не на просьбу об оценке, хоть она и ушла позже."""
+        anna, mama = await self._client(ANNA), await self._client(MAMA)
+        await self._promo(anna, sent_at=_ago(days=1))
+        mama_order = await self._order_to_rate(mama, requested_at=_ago(hours=1))
+
+        handled = await bot.handle_wahelp_inbound(_payload("Стоп"))
+
+        self.assertTrue(handled)
+        self.assertTrue(await self._opted_out(anna))
+        self.assertFalse(await self._opted_out(mama))
+        self.assertIsNone(await self._rating(mama_order))
+
+    async def test_shared_rating_skips_promo_letter(self):
+        """«5» — ответ на просьбу об оценке, а не на промо, хоть оно и ушло позже."""
+        anna, mama = await self._client(ANNA), await self._client(MAMA)
+        mama_order = await self._order_to_rate(mama, requested_at=_ago(days=1))
+        # Заказ дочери без просьбы об оценке: чужая пятёрка не должна лечь в него.
+        anna_order = await self._fetchval("INSERT INTO orders (client_id) VALUES ($1) RETURNING id", anna)
+        await self._promo(anna, sent_at=_ago(hours=1))
+
+        handled = await bot.handle_wahelp_inbound(_payload("5"))
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._rating(mama_order), 5)
+        self.assertIsNone(await self._rating(anna_order))
+
+    async def test_shared_one_after_rating_letter(self):
+        """«1» — и оценка, и отклик: последнее письмо любого вида. Здесь — просьба об оценке."""
+        anna, mama = await self._client(ANNA), await self._client(MAMA)
+        await self._promo(anna, sent_at=_ago(days=1))
+        mama_order = await self._order_to_rate(mama, requested_at=_ago(hours=1))
+
+        handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._rating(mama_order), 1)
+        self.assertEqual(await self._fetchval("SELECT COUNT(*) FROM promo_callbacks"), 0)
+
+    async def test_shared_one_after_promo_letter(self):
+        """То же, а последнее письмо — промо."""
+        anna, mama = await self._client(ANNA), await self._client(MAMA)
+        mama_order = await self._order_to_rate(mama, requested_at=_ago(days=1))
+        await self._promo(anna, sent_at=_ago(hours=1))
+
+        handled = await bot.handle_wahelp_inbound(_payload("1"))
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._fetchval("SELECT client_id FROM promo_callbacks"), anna)
+        self.assertIsNone(await self._rating(mama_order))
+
+    async def test_shared_one_with_text_is_rating(self):
+        """«1» со словами — только оценка (откликом считается чистая «1»)."""
+        anna, mama = await self._client(ANNA), await self._client(MAMA)
+        mama_order = await self._order_to_rate(mama, requested_at=_ago(days=1))
+        await self._promo(anna, sent_at=_ago(hours=1))
+
+        handled = await bot.handle_wahelp_inbound(_payload("1 плохо почистили"))
+
+        self.assertTrue(handled)
+        self.assertEqual(await self._rating(mama_order), 1)
+        self.assertEqual(await self._fetchval("SELECT COUNT(*) FROM promo_callbacks"), 0)
+
     async def test_reply_client_digits_events(self):
-        """Какие письма ждут цифры или «стоп»."""
+        """Какое письмо какой ответ просит. Маме раньше ушли оба вида; письмо Анне —
+        последнее: просит такой ответ — выбрана Анна, не просит — мама."""
         anna, mama = await self._client(ANNA), await self._client(MAMA)
         await self._letter(mama, "order_rating_reminder", sent_at=_ago(days=2))
+        await self._letter(mama, "promo_reengage_first", sent_at=_ago(days=2))
         clients = [{"id": anna, "phone_digits": ANNA[2]}, {"id": mama, "phone_digits": MAMA[2]}]
-        waiting = ("order_rating_reminder", "cleaning_order_rating_reminder",
-                   "order_completed_summary_and_rating", "bonus_burn_warning",
-                   "promo_reengage_first", "promo_reengage_second", "birthday_congrats_variant_2")
-        not_waiting = ("order_created", "order_confirm_request", "order_completed_summary",
-                       "order_rating_response_high_client")
+        rating, offer = {"rating", "interest"}, {"stop", "interest"}
+        asks = {
+            "order_rating_reminder": rating,
+            "cleaning_order_rating_reminder": rating,
+            "order_completed_summary_and_rating": rating,
+            "bonus_burn_warning": offer,
+            "promo_reengage_first": offer,
+            "promo_reengage_second": offer,
+            "birthday_congrats_variant_2": offer,
+            "order_created": set(),
+            "order_confirm_request": set(),
+            "order_completed_summary": set(),
+            "order_rating_response_high_client": set(),
+        }
 
-        for event_key in waiting + not_waiting:
-            with self.subTest(event_key=event_key):
-                await self._letter(anna, event_key, sent_at=_ago(hours=1))
-                async with self.pool.acquire() as conn:
-                    digits = await bot._reply_client_digits(conn, clients)
-                    await conn.execute("DELETE FROM notification_messages WHERE client_id=$1", anna)
-                self.assertEqual(digits, ANNA[2] if event_key in waiting else MAMA[2])
+        for event_key, replies in asks.items():
+            await self._letter(anna, event_key, sent_at=_ago(hours=1))
+            for reply in ("rating", "stop", "interest"):
+                with self.subTest(event_key=event_key, reply=reply):
+                    async with self.pool.acquire() as conn:
+                        digits = await bot._reply_client_digits(conn, clients, reply=reply)
+                    self.assertEqual(digits, ANNA[2] if reply in replies else MAMA[2])
+            await self._fetchval("DELETE FROM notification_messages WHERE client_id=$1", anna)
 
     async def test_client_without_phone_is_skipped(self):
         """Второй клиент с этим кодом без номера не мешает первому."""
