@@ -4572,8 +4572,12 @@ def _confirmation_order_at_msk(pending: Mapping[str, Any]) -> datetime | None:
     return order_at.astimezone(MOSCOW_TZ) if order_at is not None else None
 
 
-async def _confirmation_pending_for(digits: str) -> asyncpg.Record | None:
+async def _confirmation_pending_for(digits: str | Sequence[str]) -> asyncpg.Record | None:
     """Живое ожидание подтверждения по телефону клиента.
+
+    Номеров может быть несколько — один собеседник у двух клиентов (Р-42 п. 4):
+    тогда ответ относится к последнему заданному вопросу. Номер один — к
+    последнему заведённому ожиданию.
 
     Живое — значит вопрос клиенту **уже ушёл** (`asked_sent_at`). Заведённое,
     но ещё не отправленное ожидание сюда не попадает: пока вопроса не было,
@@ -4586,22 +4590,24 @@ async def _confirmation_pending_for(digits: str) -> asyncpg.Record | None:
     """
     if pool is None:
         return None
+    numbers = [digits] if isinstance(digits, str) else list(dict.fromkeys(digits))
+    order_column = "created_at" if len(numbers) == 1 else "asked_sent_at"
     async with pool.acquire() as conn:
         return await conn.fetchrow(
-            """
+            f"""
             SELECT oc.lead_id, oc.deal_id, oc.client_id, oc.status, oc.order_at,
                    oc.phone_digits, oc.notified_at, oc.asked_sent_at,
                    c.full_name, c.phone
             FROM order_confirmations oc
             LEFT JOIN clients c ON c.id = oc.client_id
-            WHERE oc.phone_digits = $1
+            WHERE oc.phone_digits = ANY($1::text[])
               AND oc.status IN ('planned', 'owner_notified')
               AND oc.asked_sent_at IS NOT NULL
               AND (oc.order_at IS NULL OR oc.order_at >= NOW() - $2::interval)
-            ORDER BY oc.created_at DESC
+            ORDER BY oc.{order_column} DESC
             LIMIT 1
             """,
-            digits,
+            numbers,
             PENDING_TTL_AFTER_ORDER,
         )
 
@@ -4983,6 +4989,83 @@ async def _refresh_client_channel(entry: NotificationOutboxEntry) -> bool:
         return as_before
 
 
+async def _clients_by_sender(data: Mapping[str, Any]) -> list[asyncpg.Record]:
+    """Клиенты (`id`, `phone_digits`), у которых в этом мессенджере записан код собеседника
+    из входящего (Р-42): новый MAX номера не передаёт.
+
+    Клиенты без номера в базе не возвращаются. Канал не клиентский, кода нет или
+    ошибка — пусто.
+    """
+    try:
+        key = wahelp_dispatcher.CHANNEL_TO_KEY.get(_inbound_channel_kind(data))
+        sender_id = _sender_code(data)
+        if key is None or sender_id is None:
+            return []
+        async with pool.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT c.id, c.phone_digits
+                FROM client_channels cc
+                JOIN clients c ON c.id = cc.client_id
+                WHERE cc.channel = $1
+                  AND cc.wahelp_user_id = $2
+                  AND c.phone_digits <> ''
+                ORDER BY c.id
+                """,
+                key,
+                sender_id,
+            )
+    except Exception as exc:  # noqa: BLE001
+        # Только вид ошибки: в её тексте может оказаться код собеседника.
+        logger.warning("WAHelp: клиент по коду собеседника не найден, ошибка: %s", type(exc).__name__)
+        return []
+
+
+# Письма, на которые клиент отвечает цифрой или «стоп» (Р-42 п. 4); промо и
+# поздравления — по началу ключа (`_reply_client_digits`).
+_REPLY_WAITING_EVENTS = (
+    "order_rating_reminder",
+    "cleaning_order_rating_reminder",
+    "order_completed_summary_and_rating",
+    "bonus_burn_warning",
+)
+
+
+async def _reply_client_digits(
+    conn: asyncpg.Connection,
+    clients: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Номер клиента, к которому относится оценка, «стоп» или «1» из мессенджера без номера.
+
+    Один клиент — его номер. Несколько (один собеседник у двух клиентов) — тот, кому
+    ушло последнее письмо, ждущее цифры или «стоп», в любом мессенджере
+    (`notification_messages.sent_at`); таких писем нет или ошибка — `None`.
+    """
+    digits_by_id = {client["id"]: client["phone_digits"] for client in clients}
+    if len(digits_by_id) == 1:
+        return next(iter(digits_by_id.values()))
+    try:
+        client_id = await conn.fetchval(
+            """
+            SELECT client_id
+            FROM notification_messages
+            WHERE client_id = ANY($1::int[])
+              AND (event_key = ANY($2::text[])
+                   OR starts_with(event_key, 'promo_reengage_')
+                   OR starts_with(event_key, 'birthday_congrats_'))
+            ORDER BY sent_at DESC, id DESC
+            LIMIT 1
+            """,
+            list(digits_by_id),
+            list(_REPLY_WAITING_EVENTS),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("WAHelp: чей ответ из общего мессенджера, не определено (%s)",
+                       type(exc).__name__)
+        return None
+    return digits_by_id.get(client_id)
+
+
 async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     if pool is None:
         return False
@@ -5040,15 +5123,27 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
     # непонятый ответ.
     known_branch = is_stop or is_interest or rating_score is not None
 
-    digits = _inbound_phone_digits(data)
-    if not digits:
-        return False
+    # Номера нет — клиентов узнаём по коду собеседника (Р-42): их может быть
+    # несколько. Не узнали — как раньше, номер ищем и в `uid`.
+    digits: str | None = None
+    senders: list[asyncpg.Record] = []
+    if last_channel.lookup_enabled():
+        digits = _inbound_phone_digits(data, use_uid=False)
+        if not digits:
+            senders = await _clients_by_sender(data)
+    if not digits and not senders:
+        digits = _inbound_phone_digits(data)
+        if not digits:
+            return False
 
     # Ждём ли мы от этого клиента подтверждения заказа. Явные «да» и «нет»
     # забираем сразу: с оценками и отпиской они не пересекаются. А вот непонятое
     # сначала предлагаем старым веткам — клиент мог прислать «5» в ответ на
     # просьбу оценить прошлый заказ, и терять оценку из-за нашего вопроса нельзя.
-    pending = await _confirmation_pending_for(digits) if CLIENT_MESSAGING_ENABLED else None
+    pending = None
+    if CLIENT_MESSAGING_ENABLED:
+        pending = await _confirmation_pending_for(
+            digits or [client["phone_digits"] for client in senders])
     if pending is not None:
         answer = parse_answer(normalized_text)
         # Запрос уже отсеял неотправленные вопросы, но решение принимает правило:
@@ -5069,6 +5164,10 @@ async def handle_wahelp_inbound(payload: Mapping[str, Any]) -> bool:
         return False
 
     async with pool.acquire() as conn:
+        if senders:
+            digits = await _reply_client_digits(conn, senders)
+            if digits is None:
+                return False
         client = await conn.fetchrow(
             """
             SELECT id, full_name, phone, wahelp_preferred_channel,
