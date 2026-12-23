@@ -41,11 +41,13 @@ psql "$DSN_AS_BOT" -c "UPDATE adminbot.amo_links SET status = 'x' WHERE false"
 cd /opt/telegram-bot
 git pull --ff-only origin main
 git rev-parse --short HEAD          # запомнить: это новый боевой SHA
+psql -X -d clients_db -Atc "SELECT count(*) FROM notification_outbox WHERE status='sending'"   # только 0 (Р-44)
 sudo systemctl restart telegram-bot.service
 systemctl is-active telegram-bot.service
 journalctl -u telegram-bot.service -n 20 --no-pager
 ```
 
+Не 0 — письма сейчас уходят: подождать минуту и повторить, иначе они зависнут без отправки.
 В журнале должен быть чистый старт без трассировок. `git rev-parse --short HEAD`
 на сервере обязан совпасть с локальным `main`.
 
@@ -94,7 +96,7 @@ git remote set-url origin https://github.com/copypastpe-bot/raketaclean.git
 - `WAHELP_MAIN_CHANNEL_RULE_ENABLED`: `0` (по умолчанию) — выключено; `1` — мессенджер, из которого клиент написал, становится основным; повтор через 10 минут его не снимает, второе зависание подряд — снимает (Р-32, Р-35).
 - `WAHELP_CLIENTS_WA_CHANNEL_NUMBER`, `WAHELP_CLIENTS_CHANNEL_NUMBER`, `WAHELP_CLIENTS_MAX_CHANNEL_NUMBER`, `WAHELP_CLIENTS_MAX2_CHANNEL_NUMBER`: номера каналов Wahelp (WhatsApp 15016, Telegram 41245, старый MAX 90006, новый MAX 135958) — по ним бот узнаёт мессенджер входящего: Wahelp присылает во входящих номер канала (`channel_id`), а не его uuid (Р-36). Нет строки — входящие этого канала бот не узнаёт, правило основного канала для них молчит. Только число, без комментария в строке. Номер канала — в списке каналов проекта (`GET /api/app/projects/3193/channels`, поле `id`).
 - `LAST_CHANNEL_LOOKUP_ENABLED`: `0` (по умолчанию, строки может не быть) — выключено; `1` — перед письмом клиенту из очереди бот спрашивает робота `crm-agent`, где клиент писал последним, и этот мессенджер становится основным; робот не ответил за 3 секунды — письмо идёт по прежним правилам, о третьем сбое подряд бот пишет владельцу (Р-41, Р-42, ТЗ `docs/plans/2026-12-23-где-писал-клиент.md`). Действует только вместе с `WAHELP_MAIN_CHANNEL_RULE_ENABLED=1`; нужны миграция `0022_client_channels_times.sql`, `CRM_AGENT_LOOKUP_URL` и `CRM_AGENT_LOOKUP_KEY`. Без комментария в строке: с комментарием молча останется выключенным.
-- `CRM_AGENT_LOOKUP_URL`: адрес вопроса к роботу, `https://agent.roptick.com/wahelp/last-channel`. Без комментария в строке: он станет частью адреса. Ключ к нему — `CRM_AGENT_LOOKUP_KEY` в `.env` (вписывает владелец), тот же, что `WAHELP_LOOKUP_KEY` в `.env` у `crm-agent`. Адрес или ключ пусты при включённом выключателе — бот робота не спрашивает и пишет об этом одно предупреждение в журнал при старте.
+- `CRM_AGENT_LOOKUP_URL`: адрес вопроса к роботу, `https://agent.roptick.com/wahelp/last-channel`. Без комментария в строке: он станет частью адреса. Ключ к нему — `CRM_AGENT_LOOKUP_KEY` в `.env` (вписывает владелец: `bash scripts/lookup_key.sh` со своего мака — сразу на оба сервера), тот же, что `WAHELP_LOOKUP_KEY` в `.env` у `crm-agent`. Адрес или ключ пусты при включённом выключателе — бот робота не спрашивает и пишет об этом одно предупреждение в журнал при старте.
 
 Другие выключатели и детали их установки — см. комментарии в самом файле.
 
