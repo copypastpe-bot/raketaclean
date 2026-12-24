@@ -8,7 +8,7 @@
 > Запрещены вывод команд, квитанции деплоя, разделы «проверено» с командами.
 
 project: raketaclean
-last_updated: 2026-12-23
+last_updated: 2026-12-24
 updated_by: claude (Opus 5.6)
 status: active
 confidence: high
@@ -19,11 +19,11 @@ confidence: high
 
 ## Current State
 
-- **Код:** `main` запушен до `38288b8` (23.12); коммиты контекста сверху — пуш по слову владельца. На сервере: рабочий бот `38288b8`, админ-бот `8871f87`.
-- **Рабочий бот** — `38288b8` (23.12 22:00, миграция 0022; Р-32, Р-36 включены 23.12, Р-40). Вопрос роботу `crm-agent`, где клиент писал последним (Р-41–Р-44), включён: `LAST_CHANNEL_LOOKUP_ENABLED=1`, вживую не проверен. `switches.env`: `WAHELP_CLIENTS_MAX2_ENABLED=1` и `WAHELP_MAIN_CHANNEL_RULE_ENABLED=1` (23.12), `WAHELP_CLIENTS_*_CHANNEL_NUMBER` (Р-36), `LEADCALL_APPLY_ENABLED=1` (13.12), `DAILY_SEND_LIMIT=90` и `BONUS_BURN_WARNINGS_ENABLED=1` (11.12), `CLEANING_OLYA_FOREMAN_ID=2` (30.10).
+- **Код:** `main` запушен до `14ad081` (24.12); коммиты контекста сверху — пуш по слову владельца. На сервере: рабочий бот `14ad081`, админ-бот `8871f87`.
+- **Рабочий бот** — `14ad081` (24.12 12:55, миграция 0022; Р-32, Р-36 включены 23.12, Р-40). Вопрос роботу `crm-agent`, где клиент писал последним (Р-41–Р-44), включён: `LAST_CHANNEL_LOOKUP_ENABLED=1`, вживую не проверен. `switches.env`: `WAHELP_CLIENTS_MAX2_ENABLED=1` и `WAHELP_MAIN_CHANNEL_RULE_ENABLED=1` (23.12), `WAHELP_CLIENTS_*_CHANNEL_NUMBER` (Р-36), `LEADCALL_APPLY_ENABLED=1` (13.12), `DAILY_SEND_LIMIT=90` и `BONUS_BURN_WARNINGS_ENABLED=1` (11.12), `CLEANING_OLYA_FOREMAN_ID=2` (30.10).
 - **Админ-бот** — `8871f87` (16.12 13:09, миграция 024); `LEADCALL_PROBE_PHONE` в `.env` (15.12).
 - **Служба оповещений** — `9bb07a0` (23.09). Миграции: рабочий бот до 0022, админ-бот до 024.
-- **Тесты:** рабочий бот 1072, админ-бот 1560 (9 пропусков), служба 114.
+- **Тесты:** рабочий бот 1087, админ-бот 1560 (9 пропусков), служба 114.
 
 Работающие куски и их проверка:
 
