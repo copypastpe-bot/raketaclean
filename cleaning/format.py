@@ -47,6 +47,7 @@ def format_order_provided_alert(
     balance_after: Decimal,
     comment: str | None = None,
     olya_balance: Decimal | None = None,
+    birthday_display: str | None = None,
 ) -> str:
     """`olya_balance` — остаток денег Оли после уборки; None — уборка их не
     задела, строки нет (реестр денег Оли, ТЗ 2026-10-05, задача 2)."""
@@ -61,6 +62,8 @@ def format_order_provided_alert(
         lines.append(f"Адрес: {address}")
     if comment:
         lines.append(f"Комментарий: {comment}")
+    if birthday_display:
+        lines.append(f"🎂 ДР: {birthday_display}")
     lines += [
         f"Сумма: {_money(total_amount)}₽",
         f"Оплата: {pay_line}",
