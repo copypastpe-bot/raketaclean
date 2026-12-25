@@ -4,7 +4,8 @@
 перед звонком (ещё `public.cleaning_orders`) — только чтение, как всё в схеме `public`
 (хард-правило проекта), через `bot_pool`. Своё состояние — `adminbot.leadcall_campaigns`,
 `adminbot.leadcall_days`, `adminbot.leadcall_calls`, `adminbot.leadcall_skip_days` и
-`adminbot.leadcall_pauses` (миграции 023, 024), через `own_pool`. SQL живёт здесь,
+`adminbot.leadcall_pauses` (миграции 023, 024), через `own_pool`; оттуда же только
+читается память о календаре `adminbot.gcal_events` (`has_booking`). SQL живёт здесь,
 а не в `db.py`, — тем же приёмом, что `promo_callback/store.py`.
 """
 
@@ -16,6 +17,7 @@ from typing import Optional, Sequence
 
 import asyncpg
 
+from adminbot.amo.new_leads import NOT_ORDER_KINDS
 from adminbot.leadcall.select import (
     FRESH_FROM, SOURCE_CARD, SOURCE_LEADS, Candidate, merge)
 
@@ -434,6 +436,22 @@ class PgLeadcallStore:
         return len(rows) == count and all(row["outcome"] == "unknown" for row in rows)
 
     # --- очередь: «звоним до», снятие, дни «не звоним», пауза (ТЗ 2026-12-14, задача 3) ---
+
+    async def has_booking(self, phone10: str, today_msk: date) -> bool:
+        """В календаре есть запись клиента на `today_msk` или позже (Р-45).
+
+        Память робота о календаре (`gcal_events`), по любому телефону записи. Отменённые
+        и «не заказ» (`NOT_ORDER_KINDS`) не считаются. Перемыв эта проверка не видит:
+        он лежит в памяти без телефона и даты.
+        """
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM adminbot.gcal_events
+                    WHERE order_date >= $2 AND status <> 'cancelled' AND kind <> ALL($3::text[])
+                      AND (phone10 = $1 OR event_data->'phones' ? $1))
+                """, phone10, today_msk, list(NOT_ORDER_KINDS))
 
     async def skip_call(self, call_id: int, reason: str) -> None:
         """Проверка перед звонком не пустила: `planned` → `skipped` с причиной."""

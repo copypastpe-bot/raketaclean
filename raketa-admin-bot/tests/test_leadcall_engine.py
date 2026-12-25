@@ -1235,6 +1235,46 @@ async def test_precall_staff_optout_stop(pool):
     assert [c["phone11"] for c in fake.created] == ["7" + P4]
 
 
+async def _booking(pool, event_id, *phones, day, status="done", kind="order"):
+    await _sql(pool, "INSERT INTO adminbot.gcal_events "
+                     "(event_id, kind, order_date, phone10, event_data, status) "
+                     "VALUES ($1, $2, $3, $4, jsonb_build_object('phones', $5::text[]), $6)",
+               event_id, kind, day, phones[0], list(phones), status)
+
+
+async def test_precall_calendar_booking_skips(pool):
+    """Запись в календаре на сегодня или позже — пропуск `booked`, по любому телефону записи."""
+    day = await _day(pool, created_at=msk(8))
+    ids = [await _call(pool, day, phone) for phone in (P1, P2, P3)]
+    await _booking(pool, "today", P1, day=date(2026, 12, 14))
+    await _booking(pool, "second-phone", "9990009999", P2, day=date(2026, 12, 20))
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    assert [(await _row(pool, i))["status"] for i in ids] == ["skipped", "skipped", "dialing"]
+    assert [await _skip_reason(pool, i) for i in ids] == ["booked", "booked", None]
+    assert [c["phone11"] for c in fake.created] == ["7" + P3]
+
+
+@pytest.mark.parametrize("booking", [
+    {"day": date(2026, 12, 13)},                                # запись уже прошла
+    {"day": date(2026, 12, 20), "status": "cancelled"},         # заказ отменён
+    {"day": date(2026, 12, 20), "kind": "block"},               # не заказ: занятое время
+])
+async def test_precall_calendar_does_not_block(pool, booking):
+    day = await _day(pool, created_at=msk(8))
+    await _call(pool, day, P1)
+    await _booking(pool, "event", P1, **booking)
+    fake, clock = FakeInformer(), Clock(msk(11))
+    engine = _engine(pool, fake, clock)
+
+    await engine.tick()
+
+    assert [c["phone11"] for c in fake.created] == ["7" + P1]
+
+
 async def test_precall_skips_limited_per_tick(pool):
     """За проход — не больше 10 пропусков (решение координатора): остальное — следующим проходом."""
     assert PRECALL_SKIPS_PER_TICK == 10
