@@ -249,11 +249,14 @@ class FakeInformer:
             status="FINISH", finished=[ContactResult("79990000001", success, None)], awaiting=0)
 
 
+GAP_SEC = 270       # пауза в тестах своя: боевой темп меняется словом владельца (Р-46)
+
+
 def _settings(*, dry_run=False):
     return Settings(tg_token="t", owner_tg_id=1, bot_db_dsn="x", own_db_dsn="x",
                     amo_base_url="https://amo.example", amo_token="t",
                     leadcall_enabled=True, leadcall_dry_run=dry_run,
-                    leadcall_audio_dir=AUDIO_DIR)
+                    leadcall_audio_dir=AUDIO_DIR, leadcall_gap_sec=GAP_SEC)
 
 
 def _engine(pool, informer, clock, *, dry_run=False):
@@ -355,7 +358,7 @@ async def test_gap_between_calls(pool):
     await engine.tick()
     assert len(fake.created) == 1
 
-    clock.at = msk(11, 4, 30)                  # 270 с — пауза LEADCALL_GAP_SEC по умолчанию
+    clock.at = msk(11, 4, 30)                  # 270 с — пауза GAP_SEC
     await engine.tick()
     assert [c["phone11"] for c in fake.created] == ["7" + P1, "7" + P2]
 

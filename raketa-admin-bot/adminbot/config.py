@@ -258,7 +258,7 @@ class Settings:
     leadcall_enabled: bool = False
     leadcall_dry_run: bool = True
     leadcall_trunk_number: str = DEFAULT_LEADCALL_TRUNK_NUMBER
-    leadcall_gap_sec: int = 270
+    leadcall_gap_sec: int = 120
     # Номер владельца для пробных кампаний — 10 цифр; пусто — проба не запускается.
     leadcall_probe_phone: str = ""
     leadcall_audio_dir: str = DEFAULT_LEADCALL_AUDIO_DIR
@@ -393,7 +393,7 @@ class Settings:
             leadcall_dry_run=_flag("LEADCALL_DRY_RUN", True),
             leadcall_trunk_number=(os.environ.get("LEADCALL_TRUNK_NUMBER", "").strip()
                                    or DEFAULT_LEADCALL_TRUNK_NUMBER),
-            leadcall_gap_sec=_int("LEADCALL_GAP_SEC", 270),
+            leadcall_gap_sec=_int("LEADCALL_GAP_SEC", 120),
             leadcall_probe_phone=_phone10("LEADCALL_PROBE_PHONE"),
             leadcall_audio_dir=(os.environ.get("LEADCALL_AUDIO_DIR", "").strip()
                                 or DEFAULT_LEADCALL_AUDIO_DIR),
