@@ -61,6 +61,21 @@ def test_no_press_record_found_without_digit():
     assert digit_from_history([_no_press()], phone10=PHONE10, since=STARTED) == (True, None)
 
 
+@pytest.mark.parametrize("button, digit", [("5010", "1"), ("5011", "2")])
+def test_hangup_before_thanks_ends_is_a_press(button, digit):
+    """Нажал и положил трубку, не дослушав «спасибо»: caller — номер кнопки, а не 0000.
+
+    Записи АТС 15–29.12: перевода на 0000 нет, остался только перевод на кнопку.
+    """
+    record = _pressed([(digit, T0 + 55)])
+    record["caller_id_number"] = button
+    record["events"] = [event for event in record["events"] if event["type"] == "dtmf"]
+    record["events"].append({"type": "transfer", "number": button})
+    record["hangup_cause"] = "NORMAL_CLEARING"
+
+    assert digit_from_history([record], phone10=PHONE10, since=STARTED) == (True, digit)
+
+
 def test_other_phone_ignored():
     """Чужой номер, звонок автозвонка и запись раньше старта минус минута — не наши."""
     autocall = {"accountcode": "inbound", "caller_id_number": "100",

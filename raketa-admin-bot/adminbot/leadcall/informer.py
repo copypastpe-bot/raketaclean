@@ -44,7 +44,9 @@ WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sun
 OWN_RECORD_SLACK_SEC = 60
 # Признаки записи робота в истории (проба 12.12).
 ROBOT_ACCOUNTCODE = "outbound"
-ROBOT_CALLER_PRESSED = "0000"
+# caller звонка с нажатием: 0000 — «спасибо» дослушали; номер кнопки — положили
+# трубку раньше, перевода на 0000 не было (история АТС 15–29.12).
+ROBOT_CALLERS_PRESSED = ("0000", DIAL_PRESSED_1, DIAL_PRESSED_2)
 
 _NOT_FOUND = "AUTO_INFORMERS_NOT_FOUND"
 
@@ -158,9 +160,10 @@ def digit_from_history(records: Iterable[Mapping[str, Any]], *, phone10: str,
                        trunk: str = DEFAULT_LEADCALL_TRUNK_NUMBER) -> tuple[bool, Optional[str]]:
     """(нашлась ли запись звонка робота, первая нажатая цифра или None).
 
-    Запись робота — только две формы из пробы 12.12, обе с `accountcode=outbound`
-    и `gateway`, оканчивающимся на номер обзвона: с нажатием — `caller_id_number`
-    равен `0000`, телефон лида в `destination_number`; без нажатия — телефон лида
+    Запись робота — только две формы, обе с `accountcode=outbound` и `gateway`,
+    оканчивающимся на номер обзвона: с нажатием — `caller_id_number` равен `0000`
+    («спасибо» дослушали) или номеру кнопки 5010/5011 (положили трубку раньше),
+    телефон лида в `destination_number`; без нажатия — телефон лида
     в `caller_id_number`, `destination_number` пуст. Телефон — по последним 10
     цифрам, `start_stamp` не раньше `since` минус минута. Тем же шлюзом идут
     звонки автозвонка (`caller_id_number=100`) и входящие от лида — они не наши.
@@ -180,7 +183,7 @@ def digit_from_history(records: Iterable[Mapping[str, Any]], *, phone10: str,
             continue
         caller = str(record.get("caller_id_number") or "").strip()
         destination = str(record.get("destination_number") or "").strip()
-        pressed_form = (caller == ROBOT_CALLER_PRESSED
+        pressed_form = (caller in ROBOT_CALLERS_PRESSED
                         and _last10_digits(destination) == phone10)
         silent_form = not destination and _last10_digits(caller) == phone10
         if not (pressed_form or silent_form):
